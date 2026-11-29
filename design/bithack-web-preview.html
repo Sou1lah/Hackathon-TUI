@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>BitHack web - design preview</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&family=Newsreader:opsz,wght@6..72,400;500;600&display=swap">
+<style>
+:root{--bg:#faf9f5;--fg:#141413;--se:"Newsreader","Source Serif 4",Georgia,serif;--mo:"JetBrains Mono",ui-monospace,Menlo,Consolas,monospace;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#1a1b26;--fg:#c0caf5}}
+:root[data-theme="dark"]{--bg:#1a1b26;--fg:#c0caf5}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.5 var(--mo)}
+button,input,select,textarea{font:inherit;color:inherit}
+.wrap{display:grid;grid-template-columns:200px 1fr;gap:18px;padding:16px;max-width:1360px;margin:0 auto}
+.rail{display:flex;flex-direction:column;gap:6px;position:sticky;top:16px;align-self:start}
+.rail h1{font:600 20px var(--se);margin:0 0 6px;color:var(--ac)}
+.rail button,.rail select{border:1px solid var(--bd);background:var(--bg2);border-radius:10px;padding:7px 10px;text-align:left;cursor:pointer}
+.rail button[aria-pressed=true]{background:var(--ac);color:var(--bg);border-color:var(--ac);font-weight:700}
+.rail small{color:var(--dim);font-size:11px;margin-top:4px}
+.stage{display:flex;justify-content:center;min-width:0}
+#dev{container-type:inline-size;background:var(--bg);border:1px solid var(--bd);overflow:hidden;display:flex;flex-direction:column;height:780px;width:100%}
+#dev.desk{border-radius:16px;max-width:1120px}
+#dev.mob{width:390px;border-radius:38px;border:10px solid var(--bd);height:790px}
+.bar0{display:flex;gap:6px;align-items:center;padding:8px 14px;background:var(--bg2);border-bottom:1px solid var(--bd);color:var(--dim);font-size:12px}
+.bar0 i{width:10px;height:10px;border-radius:50%;background:var(--bd)}.bar0 span{margin-left:10px;background:var(--bg);border-radius:8px;padding:1px 12px;flex:1}
+#dev.mob .bar0{justify-content:center;padding:10px;font-size:11px}#dev.mob .bar0 i,#dev.mob .bar0 span{display:none}
+#dev.mob .bar0:before{content:"";width:90px;height:8px;border-radius:9px;background:var(--bd)}
+.app{flex:1;display:flex;flex-direction:column;min-height:0;background:var(--bg2)}
+.hd{display:flex;align-items:center;gap:10px;padding:10px 16px;background:var(--bg)}
+.lgo{margin:0;font:700 10px/1 var(--mo);color:var(--ac)}
+.chip{background:var(--ac);color:var(--bg);border-radius:8px;padding:0 9px;font:600 14px var(--se);white-space:nowrap}.chip.b{background:var(--ac2)}
+.hd .sp{margin-left:auto}
+.nav{display:flex;gap:2px;padding:2px 10px;overflow-x:auto;background:var(--bg);border-bottom:1px solid var(--bd)}
+.nav button{border:0;background:none;color:var(--dim);border-radius:99px;padding:5px 12px;margin:4px 0;cursor:pointer;font:500 15px var(--se);white-space:nowrap}
+.nav button b{font:400 12px var(--mo);margin-right:6px;color:var(--ac2)}
+.nav button[aria-current=true]{background:var(--ac);color:var(--bg);font-weight:600}.nav button[aria-current=true] b{color:var(--bg)}
+#scr{flex:1;overflow:auto;padding:18px 16px 24px}
+.g{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:20px 14px}
+.c3{grid-column:span 3}.c4{grid-column:span 4}.c5{grid-column:span 5}.c6{grid-column:span 6}.c7{grid-column:span 7}.c8{grid-column:span 8}.c12{grid-column:span 12}
+.box{position:relative;border:1px solid var(--bd);border-radius:14px;padding:16px 14px 12px;background:var(--bg2);min-width:0}
+.box>h3{position:absolute;top:-11px;left:12px;margin:0;padding:0 7px;background:var(--bg);border-radius:6px;color:var(--ac);font:600 14px var(--se)}
+.ok{color:var(--ok)}.warn{color:var(--warn)}.err{color:var(--err)}.dim{color:var(--dim)}.ac{color:var(--ac)}.ac2{color:var(--ac2)}.b{font-weight:700}
+.asc{margin:0;font:700 16px/1.05 var(--mo);color:var(--ac)}
+.k{font-size:26px;font-weight:700;line-height:1.2}
+.bar{display:block;height:8px;border-radius:9px;background:var(--bd);overflow:hidden;margin-top:6px}.bar i{display:block;height:100%;background:var(--ac)}
+.pill{display:inline-block;border-radius:99px;padding:0 9px;font-size:12px;font-weight:700;background:color-mix(in srgb,currentColor 15%,transparent);white-space:nowrap}
+.li{display:flex;gap:10px;align-items:center;padding:6px 0;border-bottom:1px dashed var(--bd)}.li:last-child{border:0}
+.btn{border:1px solid var(--bd);background:var(--bg);border-radius:10px;padding:7px 14px;cursor:pointer;font-weight:600}.btn.p{background:var(--ac);color:var(--bg);border-color:var(--ac)}.btn:hover{border-color:var(--ac)}
+.btn.big{width:100%;padding:14px;font-size:15px;border-radius:14px}.btn.dz{color:var(--err)}
+.tbl{overflow-x:auto}table{width:100%;border-collapse:collapse}th{color:var(--dim);font-weight:400;text-align:left;padding:5px 10px;border-bottom:1px solid var(--bd)}td{padding:7px 10px;border-bottom:1px dashed var(--bd);white-space:nowrap}
+tr[data-team]{cursor:pointer}tr[data-team]:hover td{background:color-mix(in srgb,var(--ac) 8%,transparent)}
+.t-m{display:none}
+.card{border:1px solid var(--bd);border-radius:14px;padding:12px;background:var(--bg2)}
+.card[data-team]{cursor:pointer;transition:border-color .15s}.card[data-team]:hover{border-color:var(--ac)}
+.cards{display:grid;gap:10px;grid-template-columns:repeat(auto-fill,minmax(230px,1fr))}
+.tag{border-radius:6px;padding:0 7px;font-size:11px;font-weight:700;color:var(--bg)}
+.FOOD{background:var(--ok)}.INTERVIEW{background:var(--ac2)}.VIDEO{background:var(--warn)}.TALK{background:var(--ac)}.DEADLINE{background:var(--err)}.SETUP{background:var(--dim)}
+.tabs{display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap}.tabs button{border:1px solid var(--bd);background:var(--bg);border-radius:99px;padding:4px 16px;cursor:pointer;font:500 15px var(--se)}.tabs button[aria-pressed=true]{background:var(--ac);color:var(--bg);border-color:var(--ac)}
+.ck{width:20px;height:20px;border-radius:6px;border:2px solid var(--bd);display:grid;place-items:center;cursor:pointer;flex:none;background:var(--bg)}.ck.on{background:var(--ok);border-color:var(--ok);color:var(--bg)}
+.vf{height:200px;border-radius:18px;background:repeating-linear-gradient(45deg,var(--bg),var(--bg) 8px,var(--bg2) 8px,var(--bg2) 16px);position:relative;display:grid;place-items:center;color:var(--dim)}
+.vf i{position:absolute;width:34px;height:34px;border:4px solid var(--ac)}.vf i:nth-child(1){top:20px;left:20px;border-right:0;border-bottom:0;border-radius:12px 0 0 0}.vf i:nth-child(2){top:20px;right:20px;border-left:0;border-bottom:0;border-radius:0 12px 0 0}.vf i:nth-child(3){bottom:20px;left:20px;border-right:0;border-top:0;border-radius:0 0 0 12px}.vf i:nth-child(4){bottom:20px;right:20px;border-left:0;border-top:0;border-radius:0 0 12px 0}
+.res{text-align:center;padding:14px}.res .n{font:600 30px var(--se)}
+.seg{display:flex;gap:6px}.seg button{flex:1;border:1px solid var(--bd);background:var(--bg);border-radius:10px;padding:9px 0;cursor:pointer;font-weight:700}.seg button[aria-pressed=true]{background:var(--ac);color:var(--bg);border-color:var(--ac)}
+.seg.lk button{opacity:.55;cursor:not-allowed}
+.fld{display:block;margin-bottom:12px}.fld span{display:block;color:var(--dim);font-size:12px;margin-bottom:3px}.fld input,.fld select{width:100%;border:1px solid var(--bd);background:var(--bg);border-radius:10px;padding:9px 12px}
+.drop{border:2px dashed var(--bd);border-radius:14px;padding:18px;text-align:center;color:var(--dim)}
+.bd{border:2px solid var(--fg);border-radius:16px;padding:12px;background:#fff;color:#111;text-align:center;width:100%}.bd .t{font:600 20px var(--se)}.bd .no{font:700 34px var(--mo);color:#000}.bd svg{width:96px;height:96px;display:block;margin:6px auto}
+.sw{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
+.pk{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin-top:12px}.pk button{border:1px solid var(--bd);background:var(--bg);border-radius:10px;padding:6px 0;cursor:pointer;display:flex;flex-direction:column;align-items:center;font-weight:700}.pk small{font-weight:400;color:var(--dim)}.pk button[aria-pressed=true]{border-color:var(--ac);box-shadow:inset 0 0 0 1px var(--ac)}
+.tgl{width:42px;height:24px;border-radius:99px;border:1px solid var(--bd);background:var(--bd);position:relative;cursor:pointer;flex:none;padding:0}
+.tgl:after{content:"";position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:50%;background:var(--bg);transition:left .15s}
+.tgl[aria-checked=true]{background:var(--ok);border-color:var(--ok)}.tgl[aria-checked=true]:after{left:20px}
+.sub{display:block;color:var(--dim);font-size:12px}
+.num{width:70px;border:1px solid var(--bd);background:var(--bg);border-radius:8px;padding:5px 8px}
+#toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:7px 16px;border-radius:10px;opacity:0;transition:.2s;pointer-events:none;z-index:9}#toast.on{opacity:1}
+/* team popup */
+dialog{padding:0;border:1px solid var(--bd);border-radius:18px;background:var(--bg);color:var(--fg);width:min(640px,calc(100vw - 24px));max-height:calc(100dvh - 32px);box-shadow:0 24px 70px #0007;overflow:hidden}
+dialog::backdrop{background:#0009;backdrop-filter:blur(3px)}
+dialog[open]{animation:pop .18s ease-out}@keyframes pop{from{opacity:0;transform:translateY(10px) scale(.98)}}
+.dw{display:flex;flex-direction:column;max-height:calc(100dvh - 34px)}
+.mh{display:flex;align-items:center;gap:12px;padding:16px 18px;border-bottom:1px solid var(--bd)}.mh h2{margin:0;font:600 26px/1.1 var(--se);color:var(--ac)}
+.x{margin-left:auto;border:1px solid var(--bd);background:var(--bg2);border-radius:10px;width:36px;height:36px;cursor:pointer;flex:none}
+.mb{overflow:auto;padding:14px 18px 18px}
+.mb h4{margin:18px 0 4px;font:600 15px var(--se);color:var(--ac)}
+.mb textarea{width:100%;border:1px solid var(--bd);background:var(--bg2);border-radius:10px;padding:9px 12px;resize:vertical}
+.st4{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}.st4>div{border:1px solid var(--bd);border-radius:12px;padding:8px 10px;background:var(--bg2);min-width:0}
+.mf{display:flex;gap:8px;flex-wrap:wrap;padding:12px 18px;border-top:1px solid var(--bd);background:var(--bg2)}
+@media (max-width:520px){.st4{grid-template-columns:1fr 1fr}.mf .btn{flex:1}}
+/* presenter */
+#pr{width:100vw;height:100dvh;max-width:none;max-height:none;border-radius:0;border:0}
+.pw{display:flex;flex-direction:column;height:100%}
+.pbar{display:flex;gap:10px;align-items:center;padding:10px 16px;flex-wrap:wrap}
+.stagep{flex:1;display:grid;place-items:center;padding:12px;min-height:0;background:var(--bg2)}
+.slide{aspect-ratio:16/9;width:min(100%,calc((100dvh - 160px)*16/9));background:#fff;color:#111;border-radius:12px;box-shadow:0 10px 40px #0005;padding:5% 7%;display:flex;flex-direction:column;justify-content:center;overflow:hidden;border-top:10px solid var(--ac)}
+.slide h1{font:600 clamp(22px,5vw,60px)/1.05 var(--se);margin:0 0 .3em}.slide p{margin:0;color:#666;font-size:clamp(11px,1.6vw,20px)}
+.slide .ln{height:clamp(8px,1.4vw,16px);background:#e8e6df;border-radius:8px;margin:1.2% 0}
+.dots{display:flex;gap:5px}.dots i{width:8px;height:8px;border-radius:50%;background:var(--bd)}.dots i.on{background:var(--ac)}
+@container (max-width:720px){
+  .g>*{grid-column:span 12!important}.lgo,.hide-m{display:none}.t-d{display:none}.t-m{display:block}
+  .nav{order:5;border-top:1px solid var(--bd);border-bottom:0;padding:2px 6px calc(2px + env(safe-area-inset-bottom,0px))}
+  .nav button{display:flex;flex-direction:column;align-items:center;padding:5px 11px;font-size:11px;border-radius:12px}.nav button b{margin:0;font-size:16px}
+  #scr{padding:14px 12px 18px}.asc{font-size:13px}.cards{grid-template-columns:1fr}
+}
+@media (max-width:900px){.wrap{grid-template-columns:1fr}.rail{flex-direction:row;flex-wrap:wrap;position:static}.rail h1,.rail small{width:100%}}
+@media (max-width:600px){.hide-s{display:none}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="rail"><h1>BitHack web</h1><div id="rl" style="display:contents"></div><select id="dv" aria-label="Device"><option value="desk">Desktop view</option><option value="mob">Mobile view</option></select><select id="th" aria-label="Theme"></select><small>Design preview with sample data. Admin only: the page opens on a sign-in screen and shows nothing until the admin signs in. Click any team to open its details.</small></div>
+  <div class="stage"><div id="dev" class="desk"><div class="bar0"><i></i><i></i><i></i><span id="url"></span></div><div class="app"><div class="hd"><pre class="lgo">╦ ╦╔═╗╔═╗╦╔═╔╦╗╔═╗╦═╗
+╠═╣╠═╣║  ╠╩╗║║║║ ╦╠╦╝
+╩ ╩╩ ╩╚═╝╩ ╩╩ ╩╚═╝╩╚═</pre><span class="chip">BitHack 2026</span><span class="chip b" id="role"></span><span class="sp dim hide-m">Fri 27 Nov, 09:12</span><button class="btn" id="out" data-out style="padding:3px 10px;margin-left:auto">Sign out</button></div><div class="nav" id="nav"></div><div id="scr"></div></div></div></div>
+</div>
+<dialog id="tm" aria-label="Team details"></dialog>
+<dialog id="pr" aria-label="Presenter"></dialog>
+<div id="toast"></div>
+<script>
+const $=s=>document.querySelector(s),p2=n=>String(n).padStart(2,"0"),sum=a=>a.reduce((x,y)=>x+y,0),esc=s=>String(s).replace(/[&<>"]/g,c=>"&#"+c.charCodeAt(0)+";");
+const TH=("Claude|#faf9f5|#f0eee6|#141413|#87867f|#d6d3c4|#d97757|#6a9bcc|#788c5d|#c08a2e|#bf4d43;Tokyo Night|#1a1b26|#16161e|#c0caf5|#565f89|#3b4261|#7aa2f7|#bb9af7|#9ece6a|#e0af68|#f7768e;Gruvbox|#282828|#1d2021|#ebdbb2|#928374|#504945|#fabd2f|#fe8019|#b8bb26|#d79921|#fb4934;Nord|#2e3440|#272c36|#d8dee9|#7b88a1|#434c5e|#88c0d0|#81a1c1|#a3be8c|#ebcb8b|#bf616a").split(";").map(r=>{const a=r.split("|");return{n:a[0],c:Object.fromEntries("bg bg2 fg dim bd ac ac2 ok warn err".split(" ").map((k,i)=>[k,a[i+1]]))}});
+const SC=[["dash","Dashboard","▦","Organizer"],["teams","Teams","☰","Organizer"],["plan","Schedule","◷","Organizer"],["scan","Check-in","⌖","Door staff"],["slides","Present","⇪","Organizer"],["score","Scoring","★","Judge"],["badge","Badges","▣","Organizer"],["set","Settings","✲","Organizer"],["join","Join","✎","Public"]];
+const TN=["Falcons","Null Pointers","Stack Overflowers","Byte Me","Git Gud","Segfault","Kernel Panic","Dev Null","Root Access","Hot Fix"],TC=[4,4,4,3,4,4,2,4,4,4],ARR=[4,4,3,2,0,4,1,3,2,0],SL=["pptx+pdf","pptx","pptx+pdf","","pdf only","pptx","","pptx+pdf","","pptx"],RP=[1,1,1,1,0,1,0,1,1,0];
+const NM="Sara Yacine Amine Lina Rania Walid Meriem Anis Nour Karim Ines Sofiane Imene Riad Amira Zaki Hanane Bilal Yasmine Ilyes Dounia Fares Salima Tarek Nadia Samir Lydia Adel Kenza Oussama Farah Redouane Asma Mehdi Hadjer Cylia Rayan".split(" ");
+let k=0;const M=TN.flatMap((t,i)=>[...Array(TC[i])].map((_,j)=>({t:i,j,n:NM[k++],a:j<ARR[i]})));
+const SCH={Thu:[["08:00","Setup and badge desk","SETUP"],["09:00","Kickoff talk","TALK"],["10:30","Repos must be public","DEADLINE"],["12:30","Lunch","FOOD"],["15:00","Video shoots: Falcons, Segfault","VIDEO"],["19:30","Dinner","FOOD"]],Fri:[["09:00","Breakfast","FOOD"],["11:00","Mentor round","TALK"],["14:00","Interviews: teams 1-5","INTERVIEW"],["16:00","Interviews: teams 6-10","INTERVIEW"],["19:30","Dinner","FOOD"]],Sat:[["09:00","Breakfast","FOOD"],["12:00","Slides due (.pptx + PDF)","DEADLINE"],["14:00","Submission deadline","DEADLINE"],["14:30","Presentations","TALK"],["17:00","Judging and awards","TALK"]]};
+const done=new Set(["Thu0","Thu1","Thu2","Thu3","Thu4","Thu5","Fri0","Fri1"]);
+/* Settings state. Several values drive other screens: slot times, presenter timer, score weights, slide checks. */
+const ST={name:"BitHack 2026",start:"2026-11-26 09:00",deadline:"2026-11-28 14:00",tz:"Africa/Algiers",maxTeams:10,maxMem:4,stale:3,
+  intMin:15,presMin:5,qaMin:3,slidesDue:"2026-11-28 12:00",warn1:true,needPdf:true,lateUp:false,
+  wFri:40,wSat:60,autoNext:true,autoLock:true,reveal:false,hideJudges:true,
+  rescan:false,beep:true,sms:true,smsMin:15,remind:true,maxMb:25,purge:true};
+const RUB=[["Presence",5],["Teamwork",5],["PowerPoint",5],["Demo",5]],RMAX=()=>sum(RUB.map(r=>r[1]));
+const DAYS=["Fri","Sat"],DN={Fri:"Day 1",Sat:"Day 2"},DL={Fri:"Day 1 · Fri 27 · Interviews",Sat:"Day 2 · Sat 28 · Presentations"};
+/* Scores per day per team: {v:[rubric values], lk:locked}. Sample: day 1 partly done, day 2 started. */
+const RS={Fri:{},Sat:{}};TN.forEach((_,i)=>{if(i<6)RS.Fri[i]={v:RUB.map((_,k)=>2+(i*3+k*5)%4),lk:true};if(i<2)RS.Sat[i]={v:RUB.map((_,k)=>2+(i*5+k*3)%4),lk:true}});
+const NOTES={0:"Strong demo at mentor round. Ask about offline mode."};
+let scr="dash",dev="desk",day="Fri",si=0,sday="Fri",pday="Sat",tm=0,last=null,joined=false,tmI=0,P=null,PT=0;
+const hm=m=>p2(Math.floor(m/60)%24)+":"+p2(m%60);
+const slot=(d,i)=>d=="Fri"?hm(14*60+(i>=5?120:0)+(i%5)*(ST.intMin+5)):hm(14*60+30+i*(ST.presMin+ST.qaMin+2));
+const dur=d=>d=="Fri"?ST.intMin:ST.presMin;
+const T=(d,i)=>RS[d][i]?sum(RS[d][i].v):null;
+const W=i=>((T("Fri",i)??0)*ST.wFri+(T("Sat",i)??0)*ST.wSat)/RMAX()/((ST.wFri+ST.wSat)||1)*100;
+const locked=d=>Object.values(RS[d]).filter(x=>x.lk).length;
+const G={"0":["╭─╮","│ │","╰─╯"],"1":[" ╷ "," │ "," ╵ "],"2":["╶─╮","╭─╯","╰─╴"],"3":["╶─╮","╶─┤","╶─╯"],"4":["╷ ╷","╰─┤","  ╵"],"5":["╭─╴","╰─╮","╶─╯"],"6":["╭─╴","├─╮","╰─╯"],"7":["╶─╮","  │","  ╵"],"8":["╭─╮","├─┤","╰─╯"],"9":["╭─╮","╰─┤","╶─╯"],":":["·"," ","·"]};
+const big=t=>[0,1,2].map(r=>[...t].map(c=>G[c][r]).join(" ")).join("\n");
+const C=(t,c,h)=>`<div class="box ${c}"><h3>${t}</h3>${h}</div>`,bar=p=>`<span class="bar"><i style="width:${Math.min(1,p)*100}%"></i></span>`,pill=(t,c)=>`<span class="pill ${c}">${t}</span>`;
+const arrived=()=>M.filter(m=>m.a).length,slidesOk=()=>SL.filter(x=>x.includes("pptx")).length;
+const slPill=x=>!x?pill("missing","err"):x==="pdf only"?pill("PDF only","warn"):x==="pptx"&&ST.needPdf?pill("pptx, no PDF","warn"):pill(x,"ok");
+const file=i=>SL[i]?"team-"+p2(i+1)+"_"+TN[i].toLowerCase().replace(/ /g,"-")+(SL[i]=="pdf only"?".pdf":".pptx"):"no file";
+const tabs=(cur,list,attr,lab=x=>x)=>`<div class="tabs">${list.map(d=>`<button ${attr}="${d}" aria-pressed="${d==cur}">${lab(d)}</button>`).join("")}</div>`;
+const qr=s=>{let h=s*2654435761>>>0,o="";for(let y=0;y<21;y++)for(let x=0;x<21;x++){const f=(x<7&&y<7)||(x>13&&y<7)||(x<7&&y>13);let on;if(f){const a=x%14,b=y%14;on=a==0||a==6||b==0||b==6||(a>1&&a<5&&b>1&&b<5)}else{h=(h*1103515245+12345)>>>0;on=(h>>16)&1}if(on)o+=`<rect x="${x}" y="${y}" width="1" height="1"/>`}return`<svg viewBox="-1 -1 23 23" shape-rendering="crispEdges">${o}</svg>`};
+function dash(){return`<div class="g">
+${C("Doors open in","c5",`<pre class="asc">${big("00:21:40:12")}</pre><div class="dim">days  hrs  min  sec</div><div style="margin-top:8px">Open day: Thu 26 Nov, 08:00</div>`)}
+${C("Check-in","c3",`<div class="k">${arrived()}<span class="dim">/${M.length}</span></div><div class="dim">people arrived</div>${bar(arrived()/M.length)}`)}
+${C("Slides","c4",`<div class="k">${slidesOk()}<span class="dim">/10</span></div><div class="dim">pptx received, due Sat 12:00</div>${bar(slidesOk()/10)}`)}
+${C("Today, Fri 27","c7",[["11:00","Mentor round","TALK"],["14:00","Interviews: teams 1-5","INTERVIEW"],["16:00","Interviews: teams 6-10","INTERVIEW"],["19:30","Dinner","FOOD"]].map(x=>`<div class="li"><span class="ac b">${x[0]}</span><span class="tag ${x[2]}">${x[2]}</span><span>${x[1]}</span></div>`).join(""))}
+${C("Needs attention","c5",`<div class="li">${pill("!","err")} ${SL.filter(x=>!x).length} teams have no slides yet</div><div class="li">${pill("!","err")} ${M.length-arrived()} people not arrived</div><div class="li">${pill("~","warn")} ${RP.filter(x=>!x).length} repo links missing</div><div class="li">${pill("~","warn")} Scoring: day 1 ${locked("Fri")}/10, day 2 ${locked("Sat")}/10</div>`)}
+${C("Teams","c12",`<div class="sw">${TN.map((t,i)=>`<div class="card" data-team="${i}"><b>#${p2(i+1)} ${t}</b><div class="dim">here ${M.filter(m=>m.t==i&&m.a).length}/${TC[i]} ${RP[i]?"":" - no repo"}</div><div class="dim">interview ${slot("Fri",i)} · talk ${slot("Sat",i)}</div></div>`).join("")}</div>`)}</div>`}
+const ph=i=>`+213 5•• •• •• ${p2(10+i*7)}`;
+function teams(){return`<div class="g">${C("Teams and contacts","c12",`<div class="tbl t-d"><table><tr><th>#</th><th>Team</th><th>Leader phone</th><th>Arrived</th><th>Repo</th><th>Slides</th><th>Weighted</th></tr>${TN.map((t,i)=>`<tr data-team="${i}"><td>${p2(i+1)}</td><td><b>${t}</b></td><td>${ph(i)} <a class="ac" href="tel:">call</a></td><td>${M.filter(m=>m.t==i&&m.a).length}/${TC[i]}</td><td>${RP[i]?pill("linked","ok"):pill("missing","err")}</td><td>${slPill(SL[i])}</td><td>${W(i).toFixed(0)}</td></tr>`).join("")}</table></div>
+<div class="cards t-m">${TN.map((t,i)=>`<div class="card"><div class="li" style="border:0;justify-content:space-between"><b>#${p2(i+1)} ${t}</b>${slPill(SL[i])}</div><div class="dim">${ph(i)}</div><div style="margin:8px 0">Arrived ${M.filter(m=>m.t==i&&m.a).length}/${TC[i]} ${RP[i]?pill("repo ok","ok"):pill("no repo","err")}</div><div style="display:flex;gap:8px"><a class="btn p" href="tel:" style="flex:1;text-align:center;text-decoration:none">Call leader</a><button class="btn" data-team="${i}" style="flex:1">Details</button></div></div>`).join("")}</div>`)}</div>`}
+function plan(){const ds=DAYS.includes(day);return`${tabs(day,Object.keys(SCH),"data-d")}<div class="g">${C(day+" run of show","c12",SCH[day].map((x,i)=>`<div class="li"><span class="ck ${done.has(day+i)?"on":""}" data-ck="${day+i}">${done.has(day+i)?"✓":""}</span><span class="ac b">${x[0]}</span><span class="tag ${x[2]}">${x[2]}</span><span>${x[1]}</span></div>`).join("")+`<div style="margin-top:12px"><button class="btn p" data-t="Add item form opens here">Add item</button></div>`)}
+${ds?C(`Team slots · ${DL[day]}`,"c12",`<div class="dim" style="margin-bottom:8px">${day=="Fri"?`${ST.intMin} min interview with the jury, slides optional.`:`${ST.presMin} min talk + ${ST.qaMin} min Q&amp;A, slides from the Present tab.`}</div><div class="sw">${TN.map((t,i)=>`<div class="card" data-team="${i}"><span class="ac b">${slot(day,i)}</span> <span class="tag ${day=="Fri"?"INTERVIEW":"TALK"}">${day=="Fri"?"INTERVIEW":"PRESENT"}</span><div><b>#${p2(i+1)} ${t}</b></div><div>${slPill(SL[i])}</div></div>`).join("")}</div>`):""}</div>`}
+function scan(){const nx=M.filter(m=>!m.a),r=last;return`<div class="g">${C("Scan badge QR","c5",`<div class="vf"><i></i><i></i><i></i><i></i><span>point the camera at a badge</span></div><div style="margin-top:12px"><button class="btn p big" data-scan>Simulate scan</button></div>${r?`<div class="card res" style="margin-top:12px;border-color:var(--${r.dup?"warn":"ok"})"><div class="${r.dup?"warn":"ok"} b">${r.dup?"ALREADY CHECKED IN":"CHECKED IN"}</div><div class="n">${r.n}</div><div>${TN[r.t]} - team #${p2(r.t+1)}</div><div class="dim">badge ${p2(r.t+1)}-${r.j+1}</div></div>`:""}`)}
+${C(`Arrived ${arrived()}/${M.length}`,"c7",bar(arrived()/M.length)+`<div class="dim" style="margin:10px 0 4px">Not yet arrived (${nx.length})</div>${nx.slice(0,7).map(m=>`<div class="li"><b>${m.n}</b><span class="dim">${TN[m.t]}</span><span class="sp" style="margin-left:auto">${pill("#"+p2(m.t+1)+"-"+(m.j+1),"warn")}</span></div>`).join("")}`)}</div>`}
+function slides(){return`<div class="g">${C(`Run order · ${DL[pday]}`,"c12",`${tabs(pday,DAYS,"data-pd",d=>DN[d]+" · "+d)}<div class="dim" style="margin-bottom:6px">${pday=="Fri"?`${ST.intMin} min interview per team`:`${ST.presMin} min talk + ${ST.qaMin} min Q&amp;A per team`}. Press Present to open the deck full screen with a timer.</div>${TN.map((t,i)=>`<div class="li"><span class="ac b">${slot(pday,i)}</span><b style="flex:1;cursor:pointer" data-team="${i}">#${p2(i+1)} ${t}</b><span class="hide-s">${slPill(SL[i])}</span><button class="btn ${SL[i]?"p":""}" data-pres="${pday}:${i}">▶ Present</button></div>`).join("")}`)}
+${C("PowerPoint collection","c12",`<div class="li" style="justify-content:space-between;flex-wrap:wrap"><span><b>${slidesOk()}/10</b> received - due <b class="err">Sat 12:00</b> - accepted: .pptx${ST.needPdf?" + PDF backup":""}${ST.lateUp?` ${pill("late uploads on","warn")}`:""}</span><button class="btn p" data-t="Zip of all slides downloads here">Download all (.zip)</button></div><div class="cards" style="margin-top:12px">${TN.map((t,i)=>`<div class="card" data-team="${i}"><div class="li" style="border:0;justify-content:space-between"><b>#${p2(i+1)} ${t}</b>${slPill(SL[i])}</div><div class="dim">${SL[i]?file(i):"waiting for upload"}</div>${SL[i]==="pdf only"?'<div class="warn">PowerPoint file missing</div>':""}</div>`).join("")}</div>`)}</div>`}
+function score(){const t=tabs(sday,[...DAYS,"All"],"data-sd",d=>d=="All"?"Overall":DN[d]+" · "+d);if(sday=="All")return t+overall();
+  const r=RS[sday][si]||{v:RUB.map(()=>0),lk:false},n=locked(sday);
+  return t+`<div class="g">${C(`Judge scoring · ${DL[sday]}`,"c7",`<div class="li" style="justify-content:space-between;border:0"><button class="btn" data-sn="-1" aria-label="Previous team">&lt;</button><b style="font:600 20px var(--se);cursor:pointer" data-team="${si}">#${p2(si+1)} ${TN[si]}</b><button class="btn" data-sn="1" aria-label="Next team">&gt;</button></div><div class="dim" style="text-align:center">slot ${slot(sday,si)} · ${slPill(SL[si])}</div>${RUB.map((x,i)=>`<div style="margin:12px 0"><div class="li" style="border:0;justify-content:space-between"><b>${esc(x[0])}</b><span class="dim">${r.v[i]}/${x[1]}</span></div><div class="seg ${r.lk?"lk":""}">${[...Array(x[1]+1).keys()].map(v=>`<button data-sc="${i}:${v}" aria-pressed="${r.v[i]==v}">${v}</button>`).join("")}</div></div>`).join("")}<div class="li" style="justify-content:space-between"><span>Total</span><span class="k ac">${sum(r.v)}<span class="dim">/${RMAX()}</span></span></div><button class="btn ${r.lk?"":"p"} big" data-lock style="margin-top:10px">${r.lk?"Locked - tap to edit":"Lock score for this team"}</button>`)}
+${C("Progress","c5",`<div class="k">${n}<span class="dim">/10</span></div><div class="dim">teams locked for ${DN[sday]}</div>${bar(n/10)}<div class="pk">${TN.map((x,i)=>{const s=RS[sday][i];return`<button data-pick="${i}" aria-pressed="${i==si}" title="${x}">#${p2(i+1)}<small>${s?sum(s.v):"-"}${s&&s.lk?" ✓":""}</small></button>`}).join("")}</div><div class="dim" style="margin-top:10px">Public leaderboard ${ST.reveal?pill("revealed","ok"):pill("hidden","warn")}. Change in Settings.</div>`)}</div>`}
+function overall(){const rows=TN.map((t,i)=>({t,i,f:T("Fri",i),s:T("Sat",i),w:W(i)})).sort((a,b)=>b.w-a.w),d=v=>v??'<span class="dim">-</span>';
+  return`<div class="g">${C("Overall standings · both days","c12",`<div class="li" style="border:0;flex-wrap:wrap"><span class="dim">Day 1 counts ${ST.wFri}%, day 2 counts ${ST.wSat}%. A day not scored yet counts as 0.</span><span style="margin-left:auto">Public ${ST.reveal?pill("revealed","ok"):pill("hidden","warn")}</span></div><div class="tbl"><table><tr><th>Rank</th><th>Team</th><th>Day 1 /${RMAX()}</th><th>Day 2 /${RMAX()}</th><th>Weighted /100</th><th></th></tr>${rows.map((r,k)=>`<tr data-team="${r.i}"><td class="b ${k<3?"ac":""}">${k+1}</td><td><b>#${p2(r.i+1)} ${r.t}</b></td><td>${d(r.f)}</td><td>${d(r.s)}</td><td class="b">${r.w.toFixed(1)}</td><td style="width:30%;min-width:90px">${bar(r.w/100)}</td></tr>`).join("")}</table></div>`)}</div>`}
+function badge(){return`<div class="g">${C("Badge sheet (print preview)","c12",`<div class="li" style="border:0;justify-content:space-between;flex-wrap:wrap"><span class="dim">QR holds a random token only. Scan at the door to mark arrival.</span><button class="btn p" data-t="Printable PDF is generated here">Print all (PDF)</button></div><div class="cards" style="grid-template-columns:repeat(auto-fill,minmax(170px,1fr))">${M.slice(0,8).map((m,i)=>`<div class="bd"><div class="t">${TN[m.t]}</div><div class="no">#${p2(m.t+1)}</div>${qr(i+3)}<div><b>${m.n}</b></div><div style="color:#666">${m.j?"Member":"Team leader"}</div></div>`).join("")}</div>`)}</div>`}
+const inp=(k,l,t="text")=>`<label class="fld"><span>${l}</span><input data-set="${k}" type="${t}" value="${esc(ST[k])}"${t=="number"?' min="0"':""}></label>`;
+const tg=(k,l,s="")=>`<div class="li"><span style="flex:1">${l}${s?`<span class="sub">${s}</span>`:""}</span><button class="tgl" role="switch" aria-checked="${!!ST[k]}" aria-label="${l}" data-st="${k}"></button></div>`;
+const row=(l,h)=>`<div class="li"><span style="flex:1">${l}</span>${h}</div>`,nin=(k,x="")=>`<input class="num" type="number" min="0" data-set="${k}" value="${ST[k]}" aria-label="${k}">${x}`;
+function set(){const ws=ST.wFri+ST.wSat;return`<div class="g">${C("Event","c7",`${inp("name","Event name")}<div class="g" style="grid-template-columns:1fr 1fr;gap:0 12px">${inp("start","Start")}${inp("deadline","Submission deadline")}</div><label class="fld"><span>Time zone</span><select data-set="tz">${["Africa/Algiers","Europe/Paris","UTC"].map(z=>`<option${z==ST.tz?" selected":""}>${z}</option>`).join("")}</select></label><div class="g" style="grid-template-columns:repeat(3,1fr);gap:0 12px">${inp("maxTeams","Max teams","number")}${inp("maxMem","Max members","number")}${inp("stale","Stale after (h)","number")}</div>`)}
+${C("Scoring rubric","c5",RUB.map((r,i)=>`<div class="li"><input data-rub="${i}" aria-label="Criterion ${i+1}" style="flex:1;min-width:0;border:1px solid var(--bd);background:var(--bg);border-radius:8px;padding:6px 10px" value="${esc(r[0])}"><input data-rmax="${i}" aria-label="Max for criterion ${i+1}" type="number" min="1" max="10" class="num" style="width:60px" value="${r[1]}"></div>`).join("")+`<div class="dim" style="margin:6px 0 10px">Total: /${RMAX()} per day</div>${row(`Day 1 weight (%)`,nin("wFri"))}${row(`Day 2 weight (%)`,nin("wSat"))}${ws!=100?`<div class="warn" style="font-size:12px">Weights add up to ${ws}%. They are scaled to 100.</div>`:""}`)}
+${C("Presentations and schedule","c6",`${row("Day 1 interview length (min)",nin("intMin"))}${row("Day 2 talk length (min)",nin("presMin"))}${row("Day 2 Q&amp;A length (min)",nin("qaMin"))}${inp("slidesDue","Slides due")}${tg("warn1","Warn presenter at 1 minute left","Timer turns amber, then red on overtime")}${tg("needPdf","Require PDF backup","Teams with only .pptx get flagged")}${tg("lateUp","Allow late uploads","Uploads after the deadline are marked late")}`)}
+${C("Judging","c6",`${tg("autoNext","Jump to next team after locking")}${tg("autoLock","Lock all scores at Sat 17:00","Judges cannot edit after awards start")}${tg("hideJudges","Hide other judges' scores","Each judge sees only their own marks")}${tg("reveal","Show public leaderboard","Off until the awards")}`)}
+${C("Check-in and notifications","c6",`${tg("rescan","Allow re-scan of a badge","Second scan shows a warning, not an error")}${tg("beep","Sound on scan")}${tg("sms","SMS team leader before their slot")}${row("Minutes before slot",nin("smsMin"))}${tg("remind","Daily reminder for missing slides")}`)}
+${C("Uploads and privacy","c6",`<div class="li">Accepted files ${pill(".pptx","ok")} ${pill(".pdf","ok")}</div>${row("Max upload size (MB)",nin("maxMb"))}${tg("purge","Delete phones, tokens and slides after the event","Runs 7 days after the deadline")}`)}
+${C("Data","c12",`<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn p" data-t="Settings saved">Save settings</button><button class="btn" data-t="scores.csv downloads here">Export scores (.csv)</button><button class="btn" data-t="teams.csv downloads here">Export teams (.csv)</button><button class="btn dz" data-reset style="margin-left:auto">Reset all scores</button></div>`)}</div>`}
+function join(){return`<div style="max-width:420px;margin:0 auto">${joined?`<div class="box" style="text-align:center;padding:30px"><h3>Done</h3><div class="k ok">Received</div><p>Falcons, team #01. You can upload again to replace the file.</p><button class="btn" data-j>Back</button></div>`:`<div class="box"><h3>Team submission</h3><label class="fld"><span>Team code</span><input value="FAL-4821"></label><label class="fld"><span>Leader phone</span><input value="+213 5•• •• •• 12"></label><label class="fld"><span>Repository link</span><input value="https://github.com/falcons/app"></label><div class="drop">Tap to choose your slides<br><span class="ac">.pptx or .pdf, up to ${ST.maxMb} MB</span></div><button class="btn p big" style="margin-top:14px" data-j>Submit</button></div>`}</div>`}
+/* Team details popup */
+function teamHtml(i){const ms=M.filter(m=>m.t==i),a=ms.filter(m=>m.a).length,
+  sc=d=>{const r=RS[d][i];return`<div class="li" style="flex-wrap:wrap"><b style="width:52px">${DN[d]}</b>${r?RUB.map((x,k)=>`<span class="dim">${esc(x[0])} <b style="color:var(--fg)">${r.v[k]}</b></span>`).join("")+`<b class="ac" style="margin-left:auto">${sum(r.v)}/${RMAX()} ${r.lk?"":pill("draft","warn")}</b>`:'<span class="dim">not scored yet</span>'}</div>`};
+  return`<div class="dw"><div class="mh"><span class="chip">#${p2(i+1)}</span><div style="min-width:0"><h2>${TN[i]}</h2><div class="dim">${ms.length} members · leader ${ms[0].n}</div></div><button class="x" data-close aria-label="Close">✕</button></div>
+<div class="mb"><div class="st4"><div><div class="dim">Arrived</div><b class="k">${a}<span class="dim">/${ms.length}</span></b></div><div><div class="dim">Slides</div>${slPill(SL[i])}</div><div><div class="dim">Repo</div>${RP[i]?pill("linked","ok"):pill("missing","err")}</div><div><div class="dim">Weighted</div><b class="k ac">${W(i).toFixed(0)}</b></div></div>
+<h4>Members</h4>${ms.map(m=>`<div class="li"><b>${m.n}</b><span class="dim">${m.j?"Member":"Leader"}</span><span class="dim hide-s">badge ${p2(i+1)}-${m.j+1}</span><span style="margin-left:auto">${m.a?pill("arrived","ok"):pill("not yet","warn")}</span></div>`).join("")}
+<h4>Contact and links</h4><div class="li"><span>☎ ${ph(i)}</span><a class="ac" href="tel:" style="margin-left:auto">call</a></div><div class="li">${RP[i]?`<span>⎇ github.com/${TN[i].toLowerCase().replace(/ /g,"-")}/app</span>`:'<span class="err">⎇ no repo linked</span>'}</div><div class="li"><span>⇪ ${file(i)}</span></div>
+<h4>Schedule</h4><div class="li"><span class="ac b">${slot("Fri",i)}</span><span class="tag INTERVIEW">INTERVIEW</span><span>Day 1 · Fri · ${ST.intMin} min</span></div><div class="li"><span class="ac b">${slot("Sat",i)}</span><span class="tag TALK">PRESENT</span><span>Day 2 · Sat · ${ST.presMin}+${ST.qaMin} min</span></div>
+<h4>Scores</h4>${sc("Fri")}${sc("Sat")}
+<h4>Notes</h4><textarea data-note="${i}" rows="3" aria-label="Organizer notes" placeholder="Private organizer notes">${esc(NOTES[i]||"")}</textarea></div>
+<div class="mf"><button class="btn" data-tn="-1" aria-label="Previous team">◀</button><button class="btn" data-tn="1" aria-label="Next team">▶</button><button class="btn" data-go="Fri:${i}" style="margin-left:auto">Score day 1</button><button class="btn" data-go="Sat:${i}">Score day 2</button><button class="btn p" data-pres="Sat:${i}">▶ Present</button></div></div>`}
+function openTeam(i){tmI=i;const d=$("#tm");d.innerHTML=teamHtml(i);if(!d.open)d.showModal()}
+/* Presenter: full-screen deck with per-team timer */
+const DECK=["Title","Problem","Solution","Live demo","Architecture","Team","Thank you"];
+function slideHtml(i,s){if(s==0)return`<p>Team #${p2(i+1)} · ${ST.name}</p><h1>${TN[i]}</h1><p>${M.filter(m=>m.t==i).map(m=>m.n).join(" · ")}</p>`;
+  if(s==DECK.length-1)return`<h1>Thank you</h1><p>Questions? · ${TN[i]}</p>`;
+  return`<p>${s+1} / ${DECK.length}</p><h1>${DECK[s]}</h1><div class="ln" style="width:80%"></div><div class="ln" style="width:65%"></div><div class="ln" style="width:72%"></div>`}
+function drawPres(){const{d,i,s}=P,has=!!SL[i],n=(i+1)%10;
+  $("#pr").innerHTML=`<div class="pw"><div class="pbar"><span class="chip">${DN[d]} · ${slot(d,i)}</span><b style="font:600 20px var(--se)">#${p2(i+1)} ${TN[i]}</b><span class="dim hide-s">${file(i)}</span><span id="ptime" class="k" style="margin-left:auto" aria-live="off"></span><button class="btn" data-close>Exit</button></div>
+<div class="stagep"><div class="slide">${has?slideHtml(i,s):`<h1 style="color:#bf4d43">No slides uploaded</h1><p>The team presents without a deck, or skip to the next team.</p>`}</div></div>
+<div class="pbar"><button class="btn" data-pv="-1" ${has?"":"disabled"}>◀ Prev</button><div class="dots">${has?DECK.map((_,k)=>`<i class="${k==s?"on":""}"></i>`).join(""):""}</div><button class="btn" data-pv="1" ${has?"":"disabled"}>Next ▶</button><span class="dim hide-s">← → keys</span><button class="btn p" style="margin-left:auto" data-pres="${d}:${n}">Next team: #${p2(n+1)} ${TN[n]} ⏭</button></div></div>`;tick()}
+function tick(){const e=P&&$("#ptime");if(!e)return;const r=dur(P.d)*60-Math.floor((Date.now()-P.t0)/1000),a=Math.abs(r);e.textContent=(r<0?"+":"")+p2(Math.floor(a/60))+":"+p2(a%60);e.className="k "+(r<0?"err":r<=60&&ST.warn1?"warn":"")}
+function openPres(v){const[d,i]=v.split(":");if($("#tm").open)$("#tm").close();P={d,i:+i,s:0,t0:Date.now()};drawPres();const dl=$("#pr");if(!dl.open)dl.showModal();clearInterval(PT);PT=setInterval(tick,1000)}
+function step(n){if(!SL[P.i])return;P.s=Math.max(0,Math.min(DECK.length-1,P.s+n));drawPres()}
+$("#pr").addEventListener("close",()=>{clearInterval(PT);P=null});
+document.addEventListener("keydown",e=>{if(!P)return;if(["ArrowRight","PageDown"," "].includes(e.key)){e.preventDefault();step(1)}else if(["ArrowLeft","PageUp"].includes(e.key)){e.preventDefault();step(-1)}});
+let admin=false;
+/* Admin-only page: signed out shows only the sign-in screen; signed in shows every admin screen. */
+const ADM=SC.filter(x=>x[0]!=="join");
+const can=s=>admin?ADM.some(x=>x[0]==s):s==="login";
+function login(){return`<div style="max-width:380px;margin:30px auto"><div class="box"><h3>Admin sign in</h3><p class="dim" style="margin-top:0">This page is for the admin only. Nothing loads until the code is checked.</p><label class="fld"><span>Admin code</span><input type="password" placeholder="••••••"></label><button class="btn p big" data-login>Sign in</button></div></div>`}
+const VIEW={dash,teams,plan,scan,slides,score,badge,set,login};
+function render(){const t=TH[tm].c,r=document.documentElement.style;for(const x in t)r.setProperty("--"+x,t[x]);
+  if(!can(scr))scr=admin?"dash":"login";
+  $("#dev").className=dev;$("#url").textContent="bithack.workers.dev/admin"+(scr==="login"?"":"/"+scr);
+  $("#role").textContent="Admin";$("#dv").value=dev;
+  $("#out").style.display=admin?"":"none";
+  const vis=admin?ADM:[];
+  $("#rl").innerHTML=vis.map(x=>`<button data-s="${x[0]}" aria-pressed="${x[0]==scr}">${x[2]} ${x[1]}</button>`).join("");
+  $("#nav").style.display=admin?"":"none";
+  $("#nav").innerHTML=vis.map(x=>`<button data-s="${x[0]}" aria-current="${x[0]==scr}"><b>${x[2]}</b>${x[1]}</button>`).join("");
+  const y=$("#scr").scrollTop;$("#scr").innerHTML=VIEW[scr]();$("#scr").scrollTop=y}
+function toast(m){const e=$("#toast");e.textContent=m;e.classList.add("on");clearTimeout(toast.h);toast.h=setTimeout(()=>e.classList.remove("on"),1800)}
+const cur=()=>RS[sday][si]||(RS[sday][si]={v:RUB.map(()=>0),lk:false});
+document.addEventListener("click",e=>{
+  if(e.target.tagName=="DIALOG"){e.target.close();return} // backdrop click
+  if(e.target.closest("a[href^='tel:']")){e.preventDefault();toast("Calling leader...");return}
+  const x=e.target.closest("[data-s],[data-d],[data-ck],[data-scan],[data-sn],[data-sc],[data-lock],[data-t],[data-j],[data-login],[data-out],[data-team],[data-tn],[data-pres],[data-pv],[data-go],[data-close],[data-sd],[data-pd],[data-pick],[data-st],[data-reset]");if(!x)return;const d=x.dataset,h=a=>x.hasAttribute(a);
+  if(h("data-close")){x.closest("dialog").close();return}
+  if(d.team!=null){openTeam(+d.team);return}
+  if(d.tn){openTeam((tmI+ +d.tn+10)%10);return}
+  if(d.pres){openPres(d.pres);return}
+  if(d.pv){step(+d.pv);return}
+  if(d.t){toast(d.t);return}
+  if(d.go){const[a,b]=d.go.split(":");$("#tm").close();scr="score";sday=a;si=+b}
+  else if(h("data-login")){admin=true;scr="dash"}else if(h("data-out")){admin=false;scr="login"}
+  else if(d.s)scr=d.s;else if(d.d)day=d.d;else if(d.sd)sday=d.sd;else if(d.pd)pday=d.pd;else if(d.pick)si=+d.pick;
+  else if(d.ck){done.has(d.ck)?done.delete(d.ck):done.add(d.ck)}
+  else if(h("data-scan")){const nx=M.filter(m=>!m.a);if(nx.length&&Math.random()>.2){nx[0].a=true;last={...nx[0],dup:false}}else last={...M[0],dup:true}}
+  else if(d.sn){si=(si+ +d.sn+10)%10}
+  else if(d.sc){const[a,b]=d.sc.split(":"),r=cur();if(r.lk){toast("Unlock to edit");return}r.v[a]=+b}
+  else if(h("data-lock")){const r=cur();r.lk=!r.lk;if(r.lk&&ST.autoNext){si=(si+1)%10;toast(`Locked. Next: ${TN[si]}`)}}
+  else if(d.st){ST[d.st]=!ST[d.st]}
+  else if(h("data-reset")){if(!confirm("Reset scores for both days? This cannot be undone."))return;RS.Fri={};RS.Sat={};toast("All scores cleared")}
+  else if(h("data-j")){joined=!joined}
+  render()});
+document.addEventListener("change",e=>{const t=e.target,ds=t.dataset;
+  if(ds.set){ST[ds.set]=t.type=="number"?Math.max(0,+t.value||0):t.value}
+  else if(ds.rub!=null)RUB[ds.rub][0]=t.value||"Criterion";
+  else if(ds.rmax!=null){const i=+ds.rmax,m=Math.max(1,Math.min(10,+t.value||1));RUB[i][1]=m;for(const d of DAYS)for(const s of Object.values(RS[d]))s.v[i]=Math.min(s.v[i],m)}
+  else return;render()});
+document.addEventListener("input",e=>{const n=e.target.dataset.note;if(n!=null)NOTES[n]=e.target.value});
+$("#dv").onchange=e=>{dev=e.target.value;render()};$("#th").innerHTML=TH.map((t,i)=>`<option value="${i}">${t.n}</option>`).join("");$("#th").onchange=e=>{tm=+e.target.value;render()};
+render();
+</script>
+</body>
+</html>

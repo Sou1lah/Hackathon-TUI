@@ -1,0 +1,141 @@
+# hackmgr work log
+
+What changed in each Claude session, which files were touched, and the rules to follow next time.
+Add a new section at the top for every session. Dates are YYYY-MM-DD.
+
+---
+
+## Session 2026-11-28 (scoring, checklist, reports, team dashboard, audit)
+
+### State found at start
+
+- The build was broken. `src/agenda.rs` (checklist) and `src/report.rs` (text report) existed from an
+  earlier session, but `hackmgr.rs` never declared them as modules, so `src/views/deadlines.rs`
+  failed to compile.
+- There is no git repository, so there is no history and no undo. Back up before big edits.
+
+### 1. Terminal icons: no emoji
+
+- `hackmgr.rs`: the list highlight symbol `▶` was replaced by `> `, because some terminals draw `▶`
+  as a colour emoji. No real emoji were in the source.
+- Allowed symbols: ASCII (`[x]`, `[+]`, `>`) and plain unicode that is not an emoji
+  (`●`, `·`, `█`, `✓`, `✗`, box lines).
+
+### 2. Point editing (Scores tab, key `4`)
+
+Scoring rule, now in one place (`src/judging.rs`, `day_criteria`):
+
+| Criterion | Day 1 | Day 2 |
+|-----------|-------|-------|
+| Presence (rubric index 0) | 0..5 | 0..5 |
+| Participation (rubric index 3, stored as "Team Work" in old data) | 0..5 | 0..5 |
+| Presentation (index 1) | - | 0..5 |
+| Final result (index 2) | - | 0..5 |
+| Day max | 10 | 20 |
+
+The total is 30 points, shown as a percentage.
+
+Files:
+- `src/judging.rs`: added `PRESENCE`, `PRESENTATION`, `FINAL`, `PARTICIPATION`, `day_criteria`,
+  `day_max`, `set_day`, `adjust` and `criteria_names`. Rewrote `total` and `weighted`. Fixed the old
+  test, which expected 20 for Day 1, and added `point_editing_respects_day_and_lock`. The default
+  rubric name "Team Work" is now "Participation" (new events only).
+- `hackmgr.rs`: added `score_col` to `AppState` and the helper `start_score_prompt` (the prompt starts
+  filled with the current values). New keys on the Scores tab: `c` picks a field, `+` / `-` changes
+  one point, `e` types all points of the day. A locked day refuses edits.
+- `src/views/scores.rs`: the edited column is marked with `>`, day maxima come from `day_max`, and
+  the title shows the new keys.
+- `src/views/mod.rs`: score prompt title per day, footer hints and help lines.
+
+### 3. Deadlines: Thursday to Sunday checklist (key `5`)
+
+- `src/agenda.rs`: added a module doc, `DAY_NAMES` and `day_heading(start, day)` (for example
+  "Thursday 2026-11-26", counted from the event start). New default items are generic and all
+  unticked. Added a test.
+- `src/views/deadlines.rs`: rewritten. Today's day is marked with `*`, and the title shows `done/total`.
+- `hackmgr.rs`: `mod agenda;` declared, the Deadlines row count comes from the checklist, and `Space`
+  toggles an item.
+- The data lives in `checklist.json` next to `teams.json`. It is created on first use, and you can
+  edit it by hand.
+
+### 4. One-key report
+
+- `src/report.rs`: rewritten. Press `R` on any tab. Each press writes a new file:
+  `<event dir>/reports/report-YYYYMMDD-HHMMSS.txt`. Old reports are kept.
+- The report holds: event info, scoring rule, teams ranked by result with each criterion's points,
+  and the checklist status per day.
+- `hackmgr.rs`: `mod report;` declared and the global `R` key added.
+
+### 5. Team dashboard redesign (Enter on a team)
+
+- `src/views/mod.rs`: the two old team views (full screen and popup, about 330 lines) were replaced
+  by one `draw_team`. It has a header, a KPI strip (members, commits, last activity, goals, pitch),
+  a members table with contribution bars, the last 5 commits, goals next to judging and
+  presentation, the 2 newest mentor notes, and a key bar. Added `commit_tag` and `section`, and
+  removed `format_git_commits`.
+- `hackmgr.rs`: team keys changed. `s` opens the score prompt, `p` launches the slides,
+  `u` pulls (this used to be `p`), `f` fetches, and `L` / `P` still work.
+
+### 6. Freeze and 150% CPU fixed
+
+- Cause: the theme watcher in `run_tui` (`hackmgr.rs`) watched the whole `~/.config/hackmgr/`
+  folder and reacted to every event, including plain reads. Each theme reload read the file, which
+  created the next event, so the main loop never drew the screen or read keys.
+- Fix: react only to modify or create events for `theme.toml`, and reload at most once per loop.
+- CPU after the fix is about 50%. The rest comes from running `git` for every team on every frame
+  (see open item 6 below).
+
+### Audit 2026-11-28: open items, not fixed yet
+
+1. The web admin API is open when the `ADMIN_SECRET` environment variable is not set
+   (`web/app/api/teams/[id]/route.ts`).
+2. The web app reads `events/<slug>/teams.json`, which does not exist for the current event, so it
+   returns 500. The TUI falls back to the root `teams.json` (`web/lib/teams.ts`).
+3. `EventChecklist::load` overwrites a `checklist.json` that has a typo with the defaults.
+4. The `L` lock skips teams that have no score yet.
+5. The `hackmgr score` CLI prints the wrong Day 1 total and ignores the lock.
+6. `stats()` starts git processes for every team on every frame. Cache it for a few seconds.
+7. About 8 Settings options do nothing (slot times, talk timer, weights, auto next, reveal, warning).
+8. Editing the rubric in Settings breaks the fixed criterion positions.
+9. `hack-start.sh` watches only teams 1 to 10. There are 11 teams.
+10. Saving `teams.json` from the TUI drops unknown fields, such as `stack`.
+11. 594 lines of `#[cfg(any())]` dead code in `hackmgr.rs`.
+12. Hardcoded path to `sheets-sync.py` in `web/lib/sheets.ts`.
+13. Unused web packages and components in `web/components/ui/`.
+
+### Checked
+
+- `cargo build --release` passes, with one known warning: `max_total` and `slot_time` are unused.
+- `cargo test`: 13 passed.
+- Driven in tmux with the release build: Scores editing, Deadlines toggle, `R` report, the team
+  dashboard, and the freeze fix. The test files were deleted afterwards, and `judging.json` was left
+  unchanged.
+
+---
+
+## Do
+
+- Build and run the tests after every change: `cargo build --release && cargo test`.
+- Test the TUI with the **release** build. The debug build is too slow while item 6 is open.
+- Keep the scoring rule only in `src/judging.rs` (`day_criteria`, `total`, `day_max`). Views, the
+  report and the CLI must call these, never re-add points by hand.
+- Use ASCII or non-emoji unicode for icons.
+- Load data with the existing helpers: `read_config`, `Judging::load`, `EventChecklist::load`,
+  `load_mentor`, `stats`.
+- Back up `judging.json`, `teams.json`, `mentor.json` and `checklist.json` before testing by hand.
+  Testing writes to them. There is no git to restore from.
+- Add new modules in `hackmgr.rs` with `#[path = "src/<file>.rs"] mod <name>;`, or they are not
+  compiled.
+- Write the date and the files changed into this log at the end of each session.
+
+## Do not
+
+- Do not add emoji to the TUI.
+- Do not write scores while ignoring `locked`.
+- Do not watch folders for every event kind. Filter by event type and file name.
+- Do not run `git` or read files in a tight loop without caching.
+- Do not change team repositories under `repos/`. The tool is read-only for them.
+- Do not run `tmux kill-server`. It closes the user's own tmux sessions. Kill only the test session
+  by name.
+- Do not leave test output behind (`reports/`, `checklist.json` made by a test run).
+- Do not commit secrets (`.env`, Google credentials, `ADMIN_SECRET`).

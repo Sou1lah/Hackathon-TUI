@@ -1,0 +1,140 @@
+{
+  "items": [
+    {
+      "id": 0,
+      "day_idx": 0,
+      "day_name": "Thursday",
+      "time": "09:00",
+      "title": "Registration and check-in",
+      "done": false
+    },
+    {
+      "id": 1,
+      "day_idx": 0,
+      "day_name": "Thursday",
+      "time": "10:30",
+      "title": "Opening and challenge reveal",
+      "done": false
+    },
+    {
+      "id": 2,
+      "day_idx": 0,
+      "day_name": "Thursday",
+      "time": "12:00",
+      "title": "Team formation and seating",
+      "done": false
+    },
+    {
+      "id": 3,
+      "day_idx": 0,
+      "day_name": "Thursday",
+      "time": "14:00",
+      "title": "Repositories created and cloned",
+      "done": false
+    },
+    {
+      "id": 4,
+      "day_idx": 0,
+      "day_name": "Thursday",
+      "time": "20:00",
+      "title": "Welcome dinner",
+      "done": false
+    },
+    {
+      "id": 5,
+      "day_idx": 1,
+      "day_name": "Friday",
+      "time": "08:30",
+      "title": "Morning standups",
+      "done": false
+    },
+    {
+      "id": 6,
+      "day_idx": 1,
+      "day_name": "Friday",
+      "time": "11:00",
+      "title": "Prototype checkpoint",
+      "done": false
+    },
+    {
+      "id": 7,
+      "day_idx": 1,
+      "day_name": "Friday",
+      "time": "14:00",
+      "title": "Day 1 judging: presence and participation",
+      "done": false
+    },
+    {
+      "id": 8,
+      "day_idx": 1,
+      "day_name": "Friday",
+      "time": "20:00",
+      "title": "Dinner and trivia break",
+      "done": false
+    },
+    {
+      "id": 9,
+      "day_idx": 2,
+      "day_name": "Saturday",
+      "time": "03:00",
+      "title": "Slide decks due in slides/ (PPTX + PDF)",
+      "done": false
+    },
+    {
+      "id": 10,
+      "day_idx": 2,
+      "day_name": "Saturday",
+      "time": "14:00",
+      "title": "Code freeze and submission deadline",
+      "done": false
+    },
+    {
+      "id": 11,
+      "day_idx": 2,
+      "day_name": "Saturday",
+      "time": "14:30",
+      "title": "Day 2 judging: presentations and final result",
+      "done": false
+    },
+    {
+      "id": 12,
+      "day_idx": 2,
+      "day_name": "Saturday",
+      "time": "18:00",
+      "title": "Judge deliberation",
+      "done": false
+    },
+    {
+      "id": 13,
+      "day_idx": 3,
+      "day_name": "Sunday",
+      "time": "10:00",
+      "title": "Final score check and report",
+      "done": false
+    },
+    {
+      "id": 14,
+      "day_idx": 3,
+      "day_name": "Sunday",
+      "time": "12:30",
+      "title": "Awards ceremony",
+      "done": false
+    },
+    {
+      "id": 15,
+      "day_idx": 3,
+      "day_name": "Sunday",
+      "time": "14:00",
+      "title": "Photos and farewell",
+      "done": false
+    },
+    {
+      "id": 16,
+      "day_idx": 3,
+      "day_name": "Sunday",
+      "time": "16:00",
+      "title": "Archive projects and venue teardown",
+      "done": false
+    }
+  ]
+}
