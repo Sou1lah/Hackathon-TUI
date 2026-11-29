@@ -1,0 +1,3336 @@
+use chrono::{DateTime, Local, NaiveDateTime};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use crossterm::{
+    event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
+    execute,
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+};
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use ratatui::{Frame, Terminal, backend::CrosstermBackend};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Write, stdout},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+#[path = "src/theme.rs"]
+mod theme;
+#[path = "src/views/mod.rs"]
+mod views;
+#[path = "src/widgets/mod.rs"]
+mod widgets;
+#[path = "src/judging.rs"]
+mod judging;
+#[path = "src/agenda.rs"]
+mod agenda;
+#[path = "src/report.rs"]
+mod report;
+
+use theme::{BorderStyle, Theme, ThemeFile};
+
+const MAX_TEAMS: u8 = 10;
+const MAX_MEMBERS: usize = 4;
+const MIN_MEMBERS: usize = 2;
+const STALE_HOURS: i64 = 3;
+const SPARK: [&str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+const DEFAULT_START: &str = "2026-11-26 09:00";
+const DEFAULT_DEADLINE: &str = "2026-11-28 14:00";
+
+type AppResult<T> = Result<T, String>;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct Member {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    github: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct Team {
+    id: u8,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    repo: String,
+    #[serde(default)]
+    members: Vec<Member>,
+    #[serde(default)]
+    seat: Option<String>,
+    #[serde(default)]
+    phone: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct Config {
+    event: String,
+    start: String,
+    deadline: String,
+    days: Vec<String>,
+    fetch_every_sec: u64,
+    teams: Vec<Team>,
+    #[serde(default)]
+    theme: String,
+    #[serde(default)]
+    rules: Vec<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            event: "Hackathon".into(),
+            start: DEFAULT_START.into(),
+            deadline: DEFAULT_DEADLINE.into(),
+            days: vec!["4".into(), "5".into(), "6".into()],
+            fetch_every_sec: 60,
+            theme: "cyan".into(),
+            rules: Vec::new(),
+            teams: (1..=MAX_TEAMS)
+                .map(|id| Team {
+                    id,
+                    name: format!("Team {id:02}"),
+                    ..Team::default()
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct Goal {
+    #[serde(default)]
+    t: String,
+    #[serde(default)]
+    done: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct Note {
+    #[serde(default)]
+    ts: String,
+    #[serde(default)]
+    text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct MentorTeam {
+    #[serde(default)]
+    goals: Vec<Goal>,
+    #[serde(default)]
+    notes: Vec<Note>,
+    #[serde(default)]
+    needs: bool,
+}
+
+#[derive(Debug, Clone)]
+struct EventPaths {
+    root: PathBuf,
+    slug: String,
+    config: PathBuf,
+    repos: PathBuf,
+    hooks: PathBuf,
+    mentor: PathBuf,
+}
+
+impl EventPaths {
+    fn open(root: &Path, slug: &str) -> AppResult<Self> {
+        if !list_events(root)?.iter().any(|entry| entry == slug) {
+            return Err(format!("no event with slug {slug}"));
+        }
+        let candidate = root.join("events").join(slug);
+        let dir = if candidate.join("teams.json").is_file() {
+            candidate
+        } else {
+            root.to_path_buf()
+        };
+        Ok(Self {
+            root: root.to_path_buf(),
+            slug: slug.into(),
+            config: dir.join("teams.json"),
+            repos: dir.join("repos"),
+            hooks: dir.join("hooks"),
+            mentor: dir.join("mentor.json"),
+        })
+    }
+
+    fn repo_dir(&self, team: &Team) -> PathBuf {
+        self.repos.join(format!("team{:02}", team.id))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Stats {
+    commits: usize,
+    authors: BTreeMap<String, usize>,
+    author_last: BTreeMap<String, i64>,
+    last: Option<i64>,
+    msg: String,
+    days: BTreeMap<String, usize>,
+    spark: String,
+}
+
+impl Default for Stats {
+    fn default() -> Self {
+        Self {
+            commits: 0,
+            authors: BTreeMap::new(),
+            author_last: BTreeMap::new(),
+            last: None,
+            msg: "-".into(),
+            days: BTreeMap::from([("4".into(), 0), ("5".into(), 0), ("6".into(), 0)]),
+            spark: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UiScreen {
+    Dashboard,
+    Home,
+    Queue,
+    Event,
+    Team,
+    Members,
+    Teams,
+    Scores,
+    Deadlines,
+    Projects,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptKind {
+    Goal,
+    Note,
+    EventName,
+    EventStart,
+    EventDeadline,
+    Rule,
+    Score,
+    OptionValue,
+}
+
+struct AppState {
+    screen: UiScreen,
+    event: Option<EventPaths>,
+    selected: usize,
+    team_id: Option<u8>,
+    team_popup: bool,
+    goal_index: usize,
+    prompt: Option<(PromptKind, String)>,
+    event_draft_name: String,
+    event_draft_start: String,
+    event_draft_deadline: String,
+    status: String,
+    quit: bool,
+    help: bool,
+    theme: Theme,
+    theme_file: ThemeFile,
+    theme_path: PathBuf,
+    theme_error: Option<String>,
+    score_day: usize,
+    /// Rubric index focused for +/- point editing on the Scores tab.
+    score_col: usize,
+    settings_index: usize,
+}
+
+#[derive(Debug, Clone)]
+struct MemberContribution {
+    team_id: u8,
+    team_name: String,
+    name: String,
+    github: String,
+    commits: usize,
+    last: Option<i64>,
+}
+
+fn normalized_author(name: &str) -> String {
+    name.chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .map(|character| character.to_ascii_lowercase())
+        .collect()
+}
+
+fn member_commit_summary(stats: &Stats, member: &Member) -> (usize, Option<i64>) {
+    let aliases = [
+        normalized_author(&member.name),
+        normalized_author(member.github.trim_start_matches('@')),
+    ];
+    let mut commits = 0;
+    let mut last = None;
+    for (author, count) in &stats.authors {
+        let normalized = normalized_author(author);
+        if aliases
+            .iter()
+            .any(|alias| !alias.is_empty() && *alias == normalized)
+        {
+            commits += count;
+            if let Some(timestamp) = stats.author_last.get(author) {
+                last = Some(last.map_or(*timestamp, |current: i64| current.max(*timestamp)));
+            }
+        }
+    }
+    (commits, last)
+}
+
+fn member_leaderboard(app: &AppState) -> AppResult<Vec<MemberContribution>> {
+    let Some(paths) = app.event.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let config = read_config(&paths.config)?;
+    let mut members = Vec::new();
+    for team in &config.teams {
+        let activity = stats(paths, team);
+        for member in &team.members {
+            let (commits, last) = member_commit_summary(&activity, member);
+            members.push(MemberContribution {
+                team_id: team.id,
+                team_name: team.name.clone(),
+                name: member.name.clone(),
+                github: member.github.clone(),
+                commits,
+                last,
+            });
+        }
+    }
+    sort_member_contributions(&mut members);
+    Ok(members)
+}
+
+fn sort_member_contributions(members: &mut [MemberContribution]) {
+    members.sort_by(|left, right| {
+        right
+            .commits
+            .cmp(&left.commits)
+            .then_with(|| right.last.cmp(&left.last))
+            .then_with(|| left.team_id.cmp(&right.team_id))
+            .then_with(|| left.name.cmp(&right.name))
+    });
+}
+
+#[derive(Parser)]
+#[command(
+    name = "hackmgr",
+    about = "Read-only hackathon monitor and mentor dashboard"
+)]
+struct Cli {
+    #[arg(long, global = true, help = "Select an event by slug")]
+    event: Option<String>,
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    Init,
+    Team(TeamArgs),
+    Member(MemberArgs),
+    Setup,
+    Sync(TeamIdArgs),
+    Status,
+    Watch(WatchArgs),
+    Ids,
+    Tui,
+    Event {
+        #[command(subcommand)]
+        command: EventCommand,
+    },
+    Goal(GoalArgs),
+    Note(NoteArgs),
+    Flag {
+        id: u8,
+    },
+    Fetch(TeamIdArgs),
+    Pull(TeamIdArgs),
+    Fork(ForkArgs),
+    Queue,
+    Present {
+        id: u8,
+    },
+    Score(ScoreCliArgs),
+}
+
+#[derive(Args)]
+struct ScoreCliArgs {
+    id: u8,
+    #[arg(long, default_value_t = 1)]
+    day: usize,
+    #[arg(long)]
+    presence: u8,
+    #[arg(long)]
+    presentation: u8,
+    #[arg(long)]
+    project: u8,
+    #[arg(long)]
+    teamwork: u8,
+}
+
+#[derive(Args)]
+struct TeamArgs {
+    id: u8,
+    #[arg(long)]
+    name: Option<String>,
+    #[arg(long)]
+    repo: Option<String>,
+    #[arg(long)]
+    phone: Option<String>,
+}
+
+#[derive(Args)]
+struct MemberArgs {
+    id: u8,
+    name: String,
+    #[arg(long, default_value = "")]
+    github: String,
+}
+
+#[derive(Args)]
+struct TeamIdArgs {
+    id: Option<u8>,
+}
+
+#[derive(Args)]
+struct WatchArgs {
+    id: u8,
+    #[arg(long, default_value_t = 45)]
+    every: u64,
+}
+
+#[derive(Subcommand)]
+enum EventCommand {
+    Create {
+        slug: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        start: String,
+        #[arg(long)]
+        deadline: String,
+    },
+    List,
+    Use {
+        slug: String,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum GoalOp {
+    Add,
+    Done,
+    Undo,
+}
+
+#[derive(Args)]
+struct GoalArgs {
+    id: u8,
+    op: GoalOp,
+    arg: String,
+}
+
+#[derive(Args)]
+struct NoteArgs {
+    id: u8,
+    arg: String,
+}
+
+#[derive(Args)]
+struct ForkArgs {
+    id: Option<u8>,
+    #[arg(long)]
+    github: bool,
+}
+
+fn project_root() -> AppResult<PathBuf> {
+    Ok(std::env::var_os("HACKMGR_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR"))))
+}
+
+fn slugify(value: &str) -> String {
+    let mut slug = String::new();
+    let mut dash = false;
+    for ch in value.chars().flat_map(char::to_lowercase) {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+            dash = false;
+        } else if !slug.is_empty() && !dash {
+            slug.push('-');
+            dash = true;
+        }
+    }
+    slug.trim_matches('-').to_string()
+}
+
+fn legacy_slug(root: &Path) -> AppResult<Option<String>> {
+    let config = root.join("teams.json");
+    if !config.is_file() {
+        return Ok(None);
+    }
+    let cfg = read_config(&config)?;
+    Ok(Some(slugify(&cfg.event)))
+}
+
+fn list_events(root: &Path) -> AppResult<Vec<String>> {
+    let mut events = Vec::new();
+    if let Some(slug) = legacy_slug(root)? {
+        events.push(slug);
+    }
+    let events_dir = root.join("events");
+    if events_dir.is_dir() {
+        for entry in fs::read_dir(events_dir).map_err(|e| format!("cannot list events: {e}"))? {
+            let entry = entry.map_err(|e| format!("cannot read event entry: {e}"))?;
+            if entry.path().join("teams.json").is_file() {
+                events.push(entry.file_name().to_string_lossy().to_string());
+            }
+        }
+    }
+    events.sort();
+    events.dedup();
+    Ok(events)
+}
+
+fn pick_event(root: &Path, requested: Option<&str>) -> AppResult<String> {
+    let events = list_events(root)?;
+    if let Some(slug) = requested {
+        if events.iter().any(|event| event == slug) {
+            return Ok(slug.into());
+        }
+        return Err(format!(
+            "no event with slug {slug}; available: {}",
+            if events.is_empty() {
+                "(none)".into()
+            } else {
+                events.join(", ")
+            }
+        ));
+    }
+    let active = root.join(".active-event");
+    if let Ok(slug) = fs::read_to_string(active) {
+        let slug = slug.trim();
+        if events.iter().any(|event| event == slug) {
+            return Ok(slug.into());
+        }
+    }
+    if let Some(slug) = legacy_slug(root)? {
+        return Ok(slug);
+    }
+    events
+        .into_iter()
+        .next()
+        .ok_or_else(|| "no events configured; run: hackmgr init".into())
+}
+
+fn read_config(path: &Path) -> AppResult<Config> {
+    let content =
+        fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    serde_json::from_str(&content).map_err(|e| format!("invalid JSON in {}: {e}", path.display()))
+}
+
+fn write_config(path: &Path, config: &Config) -> AppResult<()> {
+    let content =
+        serde_json::to_string_pretty(config).map_err(|e| format!("cannot encode config: {e}"))?;
+    fs::write(path, format!("{content}\n"))
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+fn parse_local_time(value: &str) -> AppResult<DateTime<Local>> {
+    let naive = NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M")
+        .map_err(|_| format!("invalid date {value:?}; expected YYYY-MM-DD HH:MM"))?;
+    naive
+        .and_local_timezone(Local)
+        .single()
+        .ok_or_else(|| format!("ambiguous or invalid local time: {value}"))
+}
+
+fn create_event(root: &Path, slug: &str, name: &str, start: &str, deadline: &str) -> AppResult<()> {
+    if slug.is_empty()
+        || !slug
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+        || slug.starts_with('-')
+        || slug.ends_with('-')
+        || slug.contains("--")
+    {
+        return Err("event slug must contain lowercase letters, digits, and single hyphens".into());
+    }
+    let start_at = parse_local_time(start)?;
+    let deadline_at = parse_local_time(deadline)?;
+    if deadline_at <= start_at {
+        return Err("deadline must be later than start".into());
+    }
+    if list_events(root)?.iter().any(|event| event == slug) {
+        return Err(format!("event already exists: {slug}"));
+    }
+    let dir = root.join("events").join(slug);
+    if dir.exists() {
+        return Err(format!("event workspace already exists: {}", dir.display()));
+    }
+    fs::create_dir_all(&dir).map_err(|e| format!("cannot create event directory: {e}"))?;
+    let config = Config {
+        event: name.into(),
+        start: start.into(),
+        deadline: deadline.into(),
+        ..Config::default()
+    };
+    write_config(&dir.join("teams.json"), &config)?;
+    fs::write(root.join(".active-event"), format!("{slug}\n"))
+        .map_err(|e| format!("cannot select event: {e}"))?;
+    println!("created event {slug}");
+    Ok(())
+}
+
+fn load_mentor(paths: &EventPaths) -> AppResult<BTreeMap<String, MentorTeam>> {
+    if !paths.mentor.is_file() {
+        return Ok(BTreeMap::new());
+    }
+    let content = fs::read_to_string(&paths.mentor)
+        .map_err(|e| format!("cannot read {}: {e}", paths.mentor.display()))?;
+    serde_json::from_str(&content)
+        .map_err(|e| format!("invalid mentor data {}: {e}", paths.mentor.display()))
+}
+
+fn save_mentor(paths: &EventPaths, mentor: &BTreeMap<String, MentorTeam>) -> AppResult<()> {
+    let content = serde_json::to_string_pretty(mentor)
+        .map_err(|e| format!("cannot encode mentor data: {e}"))?;
+    fs::write(&paths.mentor, format!("{content}\n"))
+        .map_err(|e| format!("cannot write {}: {e}", paths.mentor.display()))
+}
+
+fn mentor_team<'a>(
+    mentor: &'a mut BTreeMap<String, MentorTeam>,
+    team_id: u8,
+) -> &'a mut MentorTeam {
+    mentor.entry(team_id.to_string()).or_default()
+}
+
+fn team_by_id(config: &Config, id: u8) -> AppResult<&Team> {
+    config
+        .teams
+        .iter()
+        .find(|team| team.id == id)
+        .ok_or_else(|| format!("no team with id {id}"))
+}
+
+fn team_by_id_mut(config: &mut Config, id: u8) -> AppResult<&mut Team> {
+    config
+        .teams
+        .iter_mut()
+        .find(|team| team.id == id)
+        .ok_or_else(|| format!("no team with id {id}"))
+}
+
+fn git(paths: &EventPaths, team: &Team, args: &[&str]) -> AppResult<String> {
+    let dir = paths.repo_dir(team);
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("TZ", "Africa/Algiers")
+        .stdin(Stdio::null());
+    let output = command
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if detail.is_empty() {
+            format!("git {} failed", args.join(" "))
+        } else {
+            detail
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn run_git_at(dir: &Path, args: &[&str]) -> AppResult<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("TZ", "Africa/Algiers")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if detail.is_empty() {
+            format!("git {} failed", args.join(" "))
+        } else {
+            detail
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+struct LockGuard {
+    path: PathBuf,
+}
+
+impl LockGuard {
+    fn acquire(path: PathBuf) -> AppResult<Self> {
+        for _ in 0..600 {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(_) => return Ok(Self { path }),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    thread::sleep(Duration::from_millis(100));
+                }
+                Err(error) => return Err(format!("cannot lock {}: {error}", path.display())),
+            }
+        }
+        Err(format!("timed out waiting for lock {}", path.display()))
+    }
+}
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(unix)]
+fn set_writable(path: &Path, writable: bool) -> AppResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
+    if metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    let mut permissions = metadata.permissions();
+    let mode = permissions.mode();
+    permissions.set_mode(if writable {
+        mode | 0o200
+    } else {
+        mode & !0o222
+    });
+    fs::set_permissions(path, permissions)
+        .map_err(|e| format!("cannot change permissions on {}: {e}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn set_writable(path: &Path, writable: bool) -> AppResult<()> {
+    let metadata =
+        fs::metadata(path).map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
+    let mut permissions = metadata.permissions();
+    permissions.set_readonly(!writable);
+    fs::set_permissions(path, permissions)
+        .map_err(|e| format!("cannot change permissions on {}: {e}", path.display()))
+}
+
+fn chmod_tree(root: &Path, writable: bool) -> AppResult<()> {
+    if !root.exists() {
+        return Ok(());
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in
+            fs::read_dir(&dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?
+        {
+            let entry = entry.map_err(|e| format!("cannot read directory entry: {e}"))?;
+            let path = entry.path();
+            if path.file_name().is_some_and(|name| name == ".git") {
+                continue;
+            }
+            let metadata = fs::symlink_metadata(&path)
+                .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
+            if metadata.file_type().is_symlink() {
+                continue;
+            }
+            if metadata.is_dir() {
+                stack.push(path.clone());
+            }
+            set_writable(&path, writable)?;
+        }
+    }
+    set_writable(root, writable)
+}
+
+fn ensure_hooks(paths: &EventPaths) -> AppResult<()> {
+    fs::create_dir_all(&paths.hooks).map_err(|e| format!("cannot create hooks directory: {e}"))?;
+    for hook in ["pre-commit", "commit-msg", "pre-merge-commit", "pre-push"] {
+        let path = paths.hooks.join(hook);
+        fs::write(
+            &path,
+            "#!/bin/sh\necho 'hackmgr: read-only checkout' >&2\nexit 1\n",
+        )
+        .map_err(|e| format!("cannot write hook {}: {e}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("cannot make hook executable: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn harden(paths: &EventPaths, team: &Team) -> AppResult<()> {
+    ensure_hooks(paths)?;
+    let hook_path = paths
+        .hooks
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve hooks path: {e}"))?;
+    git(
+        paths,
+        team,
+        &["config", "core.hooksPath", &hook_path.to_string_lossy()],
+    )?;
+    git(
+        paths,
+        team,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "DISABLED_READ_ONLY",
+        ],
+    )?;
+    Ok(())
+}
+
+fn sync_team(paths: &EventPaths, team: &Team) -> AppResult<()> {
+    if team.repo.trim().is_empty() {
+        return Err("no repository configured".into());
+    }
+    fs::create_dir_all(&paths.repos)
+        .map_err(|e| format!("cannot create {}: {e}", paths.repos.display()))?;
+    let _lock = LockGuard::acquire(paths.repos.join(format!(".lock{}", team.id)))?;
+    let dir = paths.repo_dir(team);
+    if !dir.exists() {
+        let output = Command::new("git")
+            .args(["clone", "--quiet", &team.repo])
+            .arg(&dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("TZ", "Africa/Algiers")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("cannot run git clone: {e}"))?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+        }
+    } else if !dir.join(".git").exists() {
+        return Err(format!(
+            "{} exists but is not a Git checkout",
+            dir.display()
+        ));
+    }
+
+    chmod_tree(&dir, true)?;
+    let result = (|| {
+        git(paths, team, &["fetch", "--all", "--prune", "--quiet"])?;
+        let _ = git(paths, team, &["remote", "set-head", "origin", "-a"]);
+        let head = git(
+            paths,
+            team,
+            &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+        )
+        .unwrap_or_default();
+        if !head.is_empty() {
+            git(paths, team, &["reset", "--hard", "--quiet", &head])?;
+            git(paths, team, &["clean", "-fdq"])?;
+        }
+        harden(paths, team)
+    })();
+    let lock_result = chmod_tree(&dir, false);
+    result?;
+    lock_result
+}
+
+fn fetch_only(paths: &EventPaths, team: &Team) -> AppResult<()> {
+    if !paths.repo_dir(team).exists() {
+        return sync_team(paths, team);
+    }
+    git(paths, team, &["fetch", "--all", "--prune", "--quiet"])?;
+    let _ = git(paths, team, &["remote", "set-head", "origin", "-a"]);
+    Ok(())
+}
+
+fn ref_name(paths: &EventPaths, team: &Team) -> String {
+    git(
+        paths,
+        team,
+        &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+    )
+    .unwrap_or_default()
+}
+
+fn stats(paths: &EventPaths, team: &Team) -> Stats {
+    let mut result = Stats::default();
+    let reference = ref_name(paths, team);
+    if reference.is_empty() {
+        return result;
+    }
+    let log = match git(
+        paths,
+        team,
+        &[
+            "log",
+            &reference,
+            "--format=%ct%x1f%an%x1f%s%x1f%ad",
+            "--date=format-local:%w",
+        ],
+    ) {
+        Ok(log) => log,
+        Err(_) => return result,
+    };
+    let now = Local::now().timestamp();
+    let mut buckets = [0usize; 12];
+    for (index, line) in log.lines().enumerate() {
+        let fields: Vec<&str> = line.split('\x1f').collect();
+        if fields.len() != 4 {
+            continue;
+        }
+        let Ok(timestamp) = fields[0].parse::<i64>() else {
+            continue;
+        };
+        let author = fields[1].to_string();
+        *result.authors.entry(author.clone()).or_default() += 1;
+        result
+            .author_last
+            .entry(author)
+            .and_modify(|latest| *latest = (*latest).max(timestamp))
+            .or_insert(timestamp);
+        if let Some(day) = result.days.get_mut(fields[3]) {
+            *day += 1;
+        }
+        let age_hours = (now - timestamp).div_euclid(3600);
+        if (0..12).contains(&age_hours) {
+            buckets[11 - age_hours as usize] += 1;
+        }
+        if index == 0 {
+            result.last = Some(timestamp);
+            result.msg = fields[2].to_string();
+        }
+        result.commits += 1;
+    }
+    let top = buckets.iter().copied().max().unwrap_or(0).max(1);
+    result.spark = buckets
+        .iter()
+        .map(|&count| {
+            if count == 0 {
+                ' '
+            } else {
+                SPARK[(count * 7 / top).min(7)]
+                    .chars()
+                    .next()
+                    .unwrap_or(' ')
+            }
+        })
+        .collect();
+    result
+}
+
+fn state(paths: &EventPaths, team: &Team, stats: &Stats) -> &'static str {
+    if team.repo.trim().is_empty() {
+        return "NO REPO";
+    }
+    if !paths.repo_dir(team).exists() {
+        return "NOT SYNCED";
+    }
+    let Some(last) = stats.last else {
+        return "NO COMMITS";
+    };
+    let age = Local::now().timestamp() - last;
+    if age < 3600 {
+        "ACTIVE"
+    } else if age < STALE_HOURS * 3600 {
+        "OK"
+    } else {
+        "STALE"
+    }
+}
+
+fn ago(timestamp: Option<i64>) -> String {
+    let Some(timestamp) = timestamp else {
+        return "-".into();
+    };
+    let seconds = Local::now().timestamp() - timestamp;
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3600 {
+        format!("{}m", seconds / 60)
+    } else if seconds < 86400 {
+        format!("{}h{:02}m", seconds / 3600, (seconds % 3600) / 60)
+    } else {
+        format!("{}d", seconds / 86400)
+    }
+}
+
+fn countdown(config: &Config) -> String {
+    match parse_local_time(&config.deadline) {
+        Ok(deadline) => {
+            let seconds = (deadline - Local::now()).num_seconds();
+            if seconds <= 0 {
+                "SUBMISSION CLOSED".into()
+            } else {
+                format!(
+                    "deadline in {:02}:{:02}:{:02}",
+                    seconds / 3600,
+                    (seconds % 3600) / 60,
+                    seconds % 60
+                )
+            }
+        }
+        Err(_) => "invalid deadline".into(),
+    }
+}
+
+fn goal_percent(data: &MentorTeam) -> u16 {
+    if data.goals.is_empty() {
+        return 0;
+    }
+    ((data.goals.iter().filter(|goal| goal.done).count() * 100) / data.goals.len()) as u16
+}
+
+fn bar(percent: u16) -> String {
+    let filled = ((percent as usize + 5) / 10).min(10);
+    format!(
+        "{}{} {:>3}%",
+        "█".repeat(filled),
+        "░".repeat(10 - filled),
+        percent
+    )
+}
+
+fn flags(stats: &Stats) -> &'static str {
+    match stats.last {
+        None => "NO COMMITS",
+        Some(last) if Local::now().timestamp() - last >= STALE_HOURS * 3600 => "STALE",
+        Some(_) => "-",
+    }
+}
+
+fn initialize(root: &Path) -> AppResult<()> {
+    let path = root.join("teams.json");
+    if path.exists() {
+        return Err("teams.json already exists".into());
+    }
+    write_config(&path, &Config::default())?;
+    println!("created {}", path.display());
+    Ok(())
+}
+
+fn event_command(root: &Path, command: EventCommand) -> AppResult<()> {
+    match command {
+        EventCommand::Create {
+            slug,
+            name,
+            start,
+            deadline,
+        } => create_event(root, &slug, &name, &start, &deadline),
+        EventCommand::List => {
+            let events = list_events(root)?;
+            let active = pick_event(root, None).ok();
+            for slug in events {
+                println!(
+                    "{} {slug}",
+                    if active.as_deref() == Some(&slug) {
+                        "*"
+                    } else {
+                        " "
+                    }
+                );
+            }
+            Ok(())
+        }
+        EventCommand::Use { slug } => {
+            let selected = pick_event(root, Some(&slug))?;
+            fs::write(root.join(".active-event"), format!("{selected}\n"))
+                .map_err(|e| format!("cannot select event: {e}"))?;
+            println!("selected event {selected}");
+            Ok(())
+        }
+    }
+}
+
+fn team_command(paths: &EventPaths, args: TeamArgs) -> AppResult<()> {
+    let mut config = read_config(&paths.config)?;
+    let team = team_by_id_mut(&mut config, args.id)?;
+    if let Some(name) = args.name {
+        team.name = name;
+    }
+    if let Some(repo) = args.repo {
+        team.repo = repo;
+    }
+    if let Some(phone) = args.phone {
+        team.phone = Some(phone);
+    }
+    let result = team.clone();
+    write_config(&paths.config, &config)?;
+    println!(
+        "team {}: {} (phone: {}) -> {}",
+        result.id,
+        result.name,
+        result.phone.as_deref().unwrap_or("-"),
+        if result.repo.is_empty() {
+            "(no repo)"
+        } else {
+            &result.repo
+        }
+    );
+    Ok(())
+}
+
+fn member_command(paths: &EventPaths, args: MemberArgs) -> AppResult<()> {
+    let mut config = read_config(&paths.config)?;
+    let team = team_by_id_mut(&mut config, args.id)?;
+    if team.members.len() >= MAX_MEMBERS {
+        return Err(format!(
+            "team {} already has {MAX_MEMBERS} members",
+            args.id
+        ));
+    }
+    team.members.push(Member {
+        name: args.name.clone(),
+        github: args.github,
+    });
+    let count = team.members.len();
+    let team_name = team.name.clone();
+    write_config(&paths.config, &config)?;
+    println!(
+        "added {} to {} ({count}/{MAX_MEMBERS})",
+        args.name, team_name
+    );
+    Ok(())
+}
+
+fn setup_or_sync(paths: &EventPaths, only: Option<u8>) -> AppResult<()> {
+    let config = read_config(&paths.config)?;
+    if let Some(id) = only {
+        team_by_id(&config, id)?;
+    }
+    let selected: Vec<&Team> = config
+        .teams
+        .iter()
+        .filter(|team| only.is_none_or(|id| team.id == id))
+        .collect();
+    let mut failed = false;
+    for team in selected {
+        if team.repo.trim().is_empty() {
+            println!("[skip] #{:02} {}", team.id, team.name);
+            continue;
+        }
+        match sync_team(paths, team) {
+            Ok(()) => println!("[ok]   #{:02} {}", team.id, team.name),
+            Err(error) => {
+                failed = true;
+                eprintln!("[fail] #{:02} {}: {error}", team.id, team.name);
+            }
+        }
+    }
+    if failed {
+        Err("one or more repositories failed to sync".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn status_command(paths: &EventPaths) -> AppResult<()> {
+    let config = read_config(&paths.config)?;
+    println!("{}  |  {}\n", config.event, countdown(&config));
+    println!(
+        "{:>2} {:<16} {:<11} {:>4} {:>4} {:>4} {:>4} {:>7}  LAST MESSAGE",
+        "#", "TEAM", "STATE", "COM", "THU", "FRI", "SAT", "LAST"
+    );
+    for team in &config.teams {
+        let activity = stats(paths, team);
+        println!(
+            "{:>2} {:<16} {:<11} {:>4} {:>4} {:>4} {:>4} {:>7}  {}",
+            team.id,
+            team.name.chars().take(16).collect::<String>(),
+            state(paths, team, &activity),
+            activity.commits,
+            activity.days.get("4").copied().unwrap_or(0),
+            activity.days.get("5").copied().unwrap_or(0),
+            activity.days.get("6").copied().unwrap_or(0),
+            ago(activity.last),
+            activity.msg.chars().take(50).collect::<String>()
+        );
+    }
+    Ok(())
+}
+
+fn watch(paths: &EventPaths, id: u8, every: u64) -> AppResult<()> {
+    let config = read_config(&paths.config)?;
+    let team = team_by_id(&config, id)?.clone();
+    let mut last_sync = 0u64;
+    loop {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if now.saturating_sub(last_sync) >= every {
+            if let Err(error) = sync_team(paths, &team) {
+                eprintln!("sync: {error}");
+            }
+            last_sync = now;
+        }
+        let activity = stats(paths, &team);
+        let reference = ref_name(paths, &team);
+        print!("\x1b]2;#{} {}\x07\x1b[H\x1b[J", team.id, team.name);
+        println!(
+            "\x1b[1;36m#{} {} | {}c | last {} | {} {}\x1b[0m",
+            team.id,
+            team.name,
+            activity.commits,
+            ago(activity.last),
+            state(paths, &team, &activity),
+            activity.spark
+        );
+        if !reference.is_empty() {
+            match git(
+                paths,
+                &team,
+                &[
+                    "log",
+                    &reference,
+                    "-n",
+                    "18",
+                    "--format=%h%x1f%ad%x1f%an%x1f%s",
+                    "--date=format-local:%a %H:%M",
+                ],
+            ) {
+                Ok(log) => {
+                    for line in log.lines() {
+                        let columns: Vec<&str> = line.split('\x1f').collect();
+                        if columns.len() == 4 {
+                            println!(
+                                "\x1b[33m{}\x1b[0m {} {}: {}",
+                                columns[0], columns[1], columns[2], columns[3]
+                            );
+                        }
+                    }
+                }
+                Err(error) => eprintln!("{error}"),
+            }
+        } else {
+            println!("(no commits yet / not synced)");
+        }
+        io::stdout().flush().map_err(|e| e.to_string())?;
+        thread::sleep(Duration::from_secs(5));
+    }
+}
+
+fn fork_team(paths: &EventPaths, team: &Team, github: bool) -> AppResult<String> {
+    if team.repo.trim().is_empty() {
+        return Err("team has no repository configured".into());
+    }
+    if !paths.repo_dir(team).exists() {
+        return Err("not synced yet (pull first)".into());
+    }
+    if github {
+        if Command::new("gh")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .status()
+            .is_err()
+        {
+            return Err("gh CLI not installed".into());
+        }
+        let output = Command::new("gh")
+            .args(["repo", "fork", &team.repo, "--clone=false"])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("cannot run gh: {e}"))?;
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .trim()
+        .to_string();
+        if !output.status.success() {
+            return Err(if text.is_empty() {
+                format!("GitHub fork failed ({})", output.status)
+            } else {
+                text
+            });
+        }
+        return Ok(if text.is_empty() {
+            "forked on GitHub".into()
+        } else {
+            text
+        });
+    }
+    let dest = paths
+        .root
+        .join("events")
+        .join(&paths.slug)
+        .join("forks")
+        .join(format!("team{:02}", team.id));
+    if dest.exists() {
+        return Err(format!("already forked: {}", dest.display()));
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("cannot create fork directory: {e}"))?;
+    }
+    let output = Command::new("git")
+        .args(["clone", "--quiet"])
+        .arg(paths.repo_dir(team))
+        .arg(&dest)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run git clone: {e}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    run_git_at(&dest, &["remote", "set-url", "origin", team.repo.as_str()])?;
+    Ok(format!("writable copy: {}", dest.display()))
+}
+
+fn update_mentor(
+    paths: &EventPaths,
+    team_id: u8,
+    operation: impl FnOnce(&mut MentorTeam) -> AppResult<()>,
+) -> AppResult<MentorTeam> {
+    let config = read_config(&paths.config)?;
+    team_by_id(&config, team_id)?;
+    let mut mentor = load_mentor(paths)?;
+    let data = mentor_team(&mut mentor, team_id);
+    operation(data)?;
+    let updated = data.clone();
+    save_mentor(paths, &mentor)?;
+    Ok(updated)
+}
+
+fn cli_goal(paths: &EventPaths, id: u8, op: GoalOp, arg: String) -> AppResult<()> {
+    let config = read_config(&paths.config)?;
+    let team = team_by_id(&config, id)?;
+    let data = update_mentor(paths, id, |data| match op {
+        GoalOp::Add => {
+            data.goals.push(Goal {
+                t: arg,
+                done: false,
+            });
+            Ok(())
+        }
+        GoalOp::Done | GoalOp::Undo => {
+            let index = arg
+                .parse::<usize>()
+                .map_err(|_| "goal number must be an integer".to_string())?;
+            let Some(goal) = index.checked_sub(1).and_then(|i| data.goals.get_mut(i)) else {
+                return Err(format!("no goal {arg} for team {id}"));
+            };
+            goal.done = matches!(op, GoalOp::Done);
+            Ok(())
+        }
+    })?;
+    println!("{}: {}", team.name, bar(goal_percent(&data)));
+    Ok(())
+}
+
+fn cli_note(paths: &EventPaths, id: u8, text: String) -> AppResult<()> {
+    update_mentor(paths, id, |data| {
+        data.notes.insert(
+            0,
+            Note {
+                ts: Local::now().format("%a %H:%M").to_string(),
+                text,
+            },
+        );
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn launch_presentation(config_path: &Path, team_id: u8) -> AppResult<String> {
+    let judging = judging::Judging::load(config_path)?;
+    let files = judging.slide_files(config_path, team_id);
+    if files.is_empty() {
+        return Err(format!("no slide files found for team #{team_id:02} in {}", judging.slides_dir(config_path).display()));
+    }
+    let target_file = &files[0];
+    let viewer = &judging.viewer;
+    let mut cmd = Command::new(viewer);
+    cmd.arg(target_file);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    match cmd.spawn() {
+        Ok(_) => Ok(format!("launched {} with {}", target_file.file_name().unwrap_or_default().to_string_lossy(), viewer)),
+        Err(e) => Err(format!("failed to spawn viewer '{viewer}': {e}")),
+    }
+}
+
+fn cli_score(paths: &EventPaths, args: ScoreCliArgs) -> AppResult<()> {
+    if args.day < 1 || args.day > 2 {
+        return Err("day must be 1 or 2".into());
+    }
+    let day_idx = args.day - 1;
+    let mut judging = judging::Judging::load(&paths.config)?;
+    let config = read_config(&paths.config)?;
+    let team = team_by_id(&config, args.id)?;
+    let values = vec![
+        args.presence.min(5),
+        args.presentation.min(5),
+        args.project.min(5),
+        args.teamwork.min(5),
+    ];
+    let tot: u32 = values.iter().map(|&x| x as u32).sum();
+    judging.score_mut(args.id, day_idx).values = values.clone();
+    judging.save(&paths.config)?;
+    println!(
+        "Team #{:02} {} Day {} score: Presence {}/5, Presentation {}/5, Project {}/5, Team Work {}/5 -> Total {}/20",
+        team.id, team.name, args.day, values[0], values[1], values[2], values[3], tot
+    );
+    Ok(())
+}
+
+fn cli_flag(paths: &EventPaths, id: u8) -> AppResult<()> {
+    let data = update_mentor(paths, id, |data| {
+        data.needs = !data.needs;
+        Ok(())
+    })?;
+    let config = read_config(&paths.config)?;
+    println!(
+        "{}: needs mentor = {}",
+        team_by_id(&config, id)?.name,
+        data.needs
+    );
+    Ok(())
+}
+
+fn cli_fetch_pull_fork(
+    paths: &EventPaths,
+    id: Option<u8>,
+    command: &str,
+    github: bool,
+) -> AppResult<()> {
+    let config = read_config(&paths.config)?;
+    if let Some(id) = id {
+        team_by_id(&config, id)?;
+    }
+    let mut failed = false;
+    for team in config
+        .teams
+        .iter()
+        .filter(|team| id.is_none_or(|id| team.id == id))
+    {
+        let result = match command {
+            "fetch" => fetch_only(paths, team).map(|_| "fetched refs".to_string()),
+            "pull" => sync_team(paths, team).map(|_| "synced".to_string()),
+            "fork" => fork_team(paths, team, github),
+            _ => unreachable!(),
+        };
+        match result {
+            Ok(message) => println!("#{:02} {}: {message}", team.id, team.name),
+            Err(error) => {
+                failed = true;
+                eprintln!("#{:02} {}: {error}", team.id, team.name);
+            }
+        }
+    }
+    if failed {
+        Err(format!("one or more {command} operations failed"))
+    } else {
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct QueueRow {
+    score: f32,
+    slug: String,
+    id: u8,
+    team: String,
+    state: String,
+    progress: u16,
+    needs: bool,
+    notes: usize,
+}
+
+fn queue_rows(root: &Path) -> Vec<QueueRow> {
+    let mut rows = Vec::new();
+    let Ok(events) = list_events(root) else {
+        return rows;
+    };
+    for slug in events {
+        let Ok(paths) = EventPaths::open(root, &slug) else {
+            continue;
+        };
+        let Ok(config) = read_config(&paths.config) else {
+            continue;
+        };
+        let mentor = load_mentor(&paths).unwrap_or_default();
+        for team in config.teams {
+            let data = mentor
+                .get(&team.id.to_string())
+                .cloned()
+                .unwrap_or_default();
+            let activity = stats(&paths, &team);
+            let status = state(&paths, &team, &activity);
+            let progress = goal_percent(&data);
+            let score = (if data.needs { 3.0 } else { 0.0 })
+                + (if status == "STALE" || status == "NO COMMITS" {
+                    2.0
+                } else {
+                    0.0
+                })
+                + (1.0 - progress as f32 / 100.0);
+            if score >= 1.5 {
+                rows.push(QueueRow {
+                    score,
+                    slug: slug.clone(),
+                    id: team.id,
+                    team: team.name,
+                    state: status.into(),
+                    progress,
+                    needs: data.needs,
+                    notes: data.notes.len(),
+                });
+            }
+        }
+    }
+    rows.sort_by(|a, b| b.score.total_cmp(&a.score));
+    rows
+}
+
+fn current_event_queue(app: &AppState, root: &Path) -> Vec<QueueRow> {
+    let Some(slug) = app.event.as_ref().map(|paths| paths.slug.as_str()) else {
+        return Vec::new();
+    };
+    queue_rows(root)
+        .into_iter()
+        .filter(|row| row.slug == slug)
+        .collect()
+}
+
+fn event_overview(root: &Path, slug: &str) -> AppResult<(EventPaths, Config, u16, usize)> {
+    let paths = EventPaths::open(root, slug)?;
+    let config = read_config(&paths.config)?;
+    let mentor = load_mentor(&paths)?;
+    let progress = if config.teams.is_empty() {
+        0
+    } else {
+        let total: u16 = config
+            .teams
+            .iter()
+            .map(|team| {
+                mentor
+                    .get(&team.id.to_string())
+                    .map(goal_percent)
+                    .unwrap_or(0)
+            })
+            .sum();
+        total / config.teams.len() as u16
+    };
+    let needs = config
+        .teams
+        .iter()
+        .filter(|team| {
+            mentor
+                .get(&team.id.to_string())
+                .is_some_and(|data| data.needs)
+        })
+        .count();
+    Ok((paths, config, progress, needs))
+}
+
+#[cfg(any())]
+fn ui_block<'a>(title: impl Into<Line<'a>>) -> Block<'a> {
+    Block::default()
+        .borders(Borders::ALL)
+        .title(title)
+        .border_style(Style::default().fg(Color::Cyan))
+}
+
+fn draw_ui(frame: &mut Frame<'_>, app: &AppState, root: &Path) {
+    views::draw_ui(frame, app, root);
+}
+
+#[cfg(any())]
+fn centered_rect(width_percent: u16, height: u16, area: Rect) -> Rect {
+    let width = area.width.saturating_mul(width_percent) / 100;
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    Rect {
+        x,
+        y,
+        width,
+        height: height.min(area.height),
+    }
+}
+
+#[cfg(any())]
+fn draw_tab_bar(app: &AppState, root: &Path) -> Paragraph<'static> {
+    let tabs = [
+        ("Dashboard", UiScreen::Dashboard),
+        ("Members", UiScreen::Members),
+        ("Teams", UiScreen::Teams),
+        ("Deadlines", UiScreen::Deadlines),
+        ("Projects", UiScreen::Projects),
+        ("Settings", UiScreen::Settings),
+    ];
+    let accent = app
+        .event
+        .as_ref()
+        .and_then(|paths| read_config(&paths.config).ok())
+        .map(|config| match config.theme.as_str() {
+            "green" => Color::Green,
+            "magenta" => Color::Magenta,
+            _ => Color::Cyan,
+        })
+        .or_else(|| {
+            pick_event(root, None)
+                .ok()
+                .and_then(|slug| EventPaths::open(root, &slug).ok())
+                .and_then(|paths| read_config(&paths.config).ok())
+                .map(|config| match config.theme.as_str() {
+                    "green" => Color::Green,
+                    "magenta" => Color::Magenta,
+                    _ => Color::Cyan,
+                })
+        })
+        .unwrap_or(Color::Cyan);
+    let mut spans = Vec::new();
+    for (index, (name, screen)) in tabs.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw("  "));
+        }
+        let active = app.screen == *screen
+            || (app.screen == UiScreen::Home && *screen == UiScreen::Dashboard)
+            || (app.screen == UiScreen::Event && *screen == UiScreen::Teams)
+            || (app.screen == UiScreen::Team && *screen == UiScreen::Teams);
+        spans.push(Span::styled(
+            format!(" {name} "),
+            if active {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Gray)
+            },
+        ));
+    }
+    Paragraph::new(Line::from(spans)).block(Block::default().borders(Borders::BOTTOM))
+}
+
+#[cfg(any())]
+fn draw_dashboard(frame: &mut Frame<'_>, app: &AppState, root: &Path, area: Rect) {
+    draw_home(frame, app, root, area);
+}
+
+#[cfg(any())]
+fn draw_home(frame: &mut Frame<'_>, app: &AppState, root: &Path, area: Rect) {
+    let events = list_events(root).unwrap_or_default();
+    let rows = events.iter().map(|slug| match event_overview(root, slug) {
+        Ok((_paths, config, progress, needs)) => {
+            let start = parse_local_time(&config.start)
+                .map(|d| d.timestamp())
+                .unwrap_or_default();
+            let deadline = parse_local_time(&config.deadline)
+                .map(|d| d.timestamp())
+                .unwrap_or_default();
+            let now = Local::now().timestamp();
+            let status = if now < start {
+                "upcoming"
+            } else if now <= deadline {
+                "LIVE"
+            } else {
+                "closed"
+            };
+            Row::new(vec![
+                Cell::from(slug.clone()),
+                Cell::from(config.event),
+                Cell::from(config.start),
+                Cell::from(config.deadline),
+                Cell::from(config.teams.len().to_string()),
+                Cell::from(status),
+                Cell::from(bar(progress)),
+                Cell::from(if needs == 0 {
+                    "-".into()
+                } else {
+                    needs.to_string()
+                }),
+            ])
+        }
+        Err(error) => Row::new(vec![
+            Cell::from(slug.clone()),
+            Cell::from(error),
+            Cell::from(""),
+            Cell::from(""),
+            Cell::from(""),
+            Cell::from(""),
+            Cell::from(""),
+            Cell::from(""),
+        ]),
+    });
+    let rows: Vec<Row> = rows.collect();
+    let mut state = TableState::default();
+    if !rows.is_empty() {
+        state.select(Some(app.selected.min(rows.len() - 1)));
+    }
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(16),
+            Constraint::Length(20),
+            Constraint::Length(17),
+            Constraint::Length(17),
+            Constraint::Length(6),
+            Constraint::Length(10),
+            Constraint::Length(18),
+            Constraint::Length(10),
+        ],
+    )
+    .header(
+        Row::new([
+            "Slug", "Event", "Start", "Deadline", "Teams", "Status", "Goals", "Needs",
+        ])
+        .style(Style::default().add_modifier(Modifier::BOLD)),
+    )
+    .row_highlight_style(Style::default().bg(Color::DarkGray).fg(Color::White))
+    .highlight_symbol("> ")
+    .block(ui_block(
+        "hackmgr — events (Enter open, c create event, m mentor queue)",
+    ));
+    frame.render_stateful_widget(table, area, &mut state);
+}
+
+#[cfg(any())]
+fn draw_queue(frame: &mut Frame<'_>, app: &AppState, root: &Path, area: Rect) {
+    let rows = queue_rows(root);
+    let items = rows.iter().map(|row| {
+        Row::new(vec![
+            Cell::from(row.slug.clone()),
+            Cell::from(format!("#{:02}", row.id)),
+            Cell::from(row.team.clone()),
+            Cell::from(row.state.clone()),
+            Cell::from(bar(row.progress)),
+            Cell::from(if row.needs { "NEEDS" } else { "-" }),
+            Cell::from(row.notes.to_string()),
+        ])
+    });
+    let rows: Vec<Row> = items.collect();
+    let mut state = TableState::default();
+    if !rows.is_empty() {
+        state.select(Some(app.selected.min(rows.len() - 1)));
+    }
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(16),
+            Constraint::Length(4),
+            Constraint::Length(18),
+            Constraint::Length(12),
+            Constraint::Length(18),
+            Constraint::Length(8),
+            Constraint::Length(6),
+        ],
+    )
+    .header(
+        Row::new(["Event", "#", "Team", "State", "Goals", "Flag", "Notes"])
+            .style(Style::default().add_modifier(Modifier::BOLD)),
+    )
+    .row_highlight_style(Style::default().bg(Color::DarkGray).fg(Color::White))
+    .highlight_symbol("> ")
+    .block(ui_block("Mentor queue — Enter open, Esc back"));
+    frame.render_stateful_widget(table, area, &mut state);
+}
+
+#[cfg(any())]
+fn draw_members(frame: &mut Frame<'_>, app: &AppState, root: &Path, area: Rect) {
+    let mut rows = Vec::new();
+    for slug in list_events(root).unwrap_or_default() {
+        if let Ok(paths) = EventPaths::open(root, &slug) {
+            if let Ok(config) = read_config(&paths.config) {
+                for team in config.teams {
+                    for member in team.members {
+                        rows.push(Row::new(vec![
+                            Cell::from(config.event.clone()),
+                            Cell::from(team.name.clone()),
+                            Cell::from(member.name),
+                            Cell::from(member.github),
+                        ]));
+                    }
+                }
+            }
+        }
+    }
+    let mut state = TableState::default();
+    if !rows.is_empty() {
+        state.select(Some(app.selected.min(rows.len() - 1)));
+    }
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(20),
+            Constraint::Length(20),
+            Constraint::Length(20),
+            Constraint::Length(20),
+        ],
+    )
+    .header(Row::new(["Event", "Team", "Member", "GitHub"]))
+    .row_highlight_style(Style::default().bg(Color::DarkGray).fg(Color::White))
+    .highlight_symbol("> ")
+    .block(ui_block("Members"));
+    frame.render_stateful_widget(table, area, &mut state);
+}
+
+#[cfg(any())]
+fn draw_teams(frame: &mut Frame<'_>, app: &AppState, root: &Path, area: Rect) {
+    let mut rows = Vec::new();
+    for slug in list_events(root).unwrap_or_default() {
+        if let Ok(paths) = EventPaths::open(root, &slug) {
+            if let Ok(config) = read_config(&paths.config) {
+                let mentor = load_mentor(&paths).unwrap_or_default();
+                for team in config.teams {
+                    let data = mentor
+                        .get(&team.id.to_string())
+                        .cloned()
+                        .unwrap_or_default();
+                    rows.push(Row::new(vec![
+                        Cell::from(config.event.clone()),
+                        Cell::from(format!("{:02}", team.id)),
+                        Cell::from(team.name.clone()),
+                        Cell::from(team.members.len().to_string()),
+                        Cell::from(team.seat.unwrap_or_else(|| "-".into())),
+                        Cell::from(bar(goal_percent(&data))),
+                    ]));
+                }
+            }
+        }
+    }
+    let mut state = TableState::default();
+    if !rows.is_empty() {
+        state.select(Some(app.selected.min(rows.len() - 1)));
+    }
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(22),
+            Constraint::Length(4),
+            Constraint::Length(24),
+            Constraint::Length(8),
+            Constraint::Length(10),
+            Constraint::Length(18),
+        ],
+    )
+    .header(Row::new(["Event", "#", "Team", "Members", "Seat", "Goals"]))
+    .row_highlight_style(Style::default().bg(Color::DarkGray).fg(Color::White))
+    .highlight_symbol("> ")
+    .block(ui_block("Teams"));
+    frame.render_stateful_widget(table, area, &mut state);
+}
+
+#[cfg(any())]
+fn draw_deadlines(frame: &mut Frame<'_>, app: &AppState, root: &Path, area: Rect) {
+    let mut rows = Vec::new();
+    for slug in list_events(root).unwrap_or_default() {
+        if let Ok(paths) = EventPaths::open(root, &slug) {
+            if let Ok(config) = read_config(&paths.config) {
+                rows.push(Row::new(vec![
+                    Cell::from(config.event.clone()),
+                    Cell::from(config.start.clone()),
+                    Cell::from(config.deadline.clone()),
+                    Cell::from(countdown(&config)),
+                ]));
+            }
+        }
+    }
+    let mut state = TableState::default();
+    if !rows.is_empty() {
+        state.select(Some(app.selected.min(rows.len() - 1)));
+    }
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(26),
+            Constraint::Length(20),
+            Constraint::Length(20),
+            Constraint::Length(24),
+        ],
+    )
+    .header(Row::new(["Event", "Start", "Deadline", "Time"]))
+    .row_highlight_style(Style::default().bg(Color::DarkGray).fg(Color::White))
+    .highlight_symbol("> ")
+    .block(ui_block("Deadlines"));
+    frame.render_stateful_widget(table, area, &mut state);
+}
+
+#[cfg(any())]
+fn draw_projects(frame: &mut Frame<'_>, app: &AppState, root: &Path, area: Rect) {
+    let mut rows = Vec::new();
+    for slug in list_events(root).unwrap_or_default() {
+        if let Ok(paths) = EventPaths::open(root, &slug) {
+            if let Ok(config) = read_config(&paths.config) {
+                for team in config.teams {
+                    rows.push(Row::new(vec![
+                        Cell::from(config.event.clone()),
+                        Cell::from(team.name),
+                        Cell::from(team.repo),
+                        Cell::from(team.seat.unwrap_or_else(|| "-".into())),
+                    ]));
+                }
+            }
+        }
+    }
+    let mut state = TableState::default();
+    if !rows.is_empty() {
+        state.select(Some(app.selected.min(rows.len() - 1)));
+    }
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(22),
+            Constraint::Length(24),
+            Constraint::Length(44),
+            Constraint::Length(10),
+        ],
+    )
+    .header(Row::new(["Event", "Team", "Repository", "Seat"]))
+    .row_highlight_style(Style::default().bg(Color::DarkGray).fg(Color::White))
+    .highlight_symbol("> ")
+    .block(ui_block("Projects"));
+    frame.render_stateful_widget(table, area, &mut state);
+}
+
+#[cfg(any())]
+fn draw_settings(frame: &mut Frame<'_>, app: &AppState, _root: &Path, area: Rect) {
+    let mut lines = vec![
+        Line::from("Theme"),
+        Line::from("  cyan"),
+        Line::from("  green"),
+        Line::from("  magenta"),
+        Line::from(""),
+        Line::from("Event rules"),
+    ];
+    if let Some(paths) = &app.event {
+        if let Ok(config) = read_config(&paths.config) {
+            lines[1] = Line::from(format!(
+                "  cyan{}",
+                if config.theme == "cyan" {
+                    " (active)"
+                } else {
+                    ""
+                }
+            ));
+            lines[2] = Line::from(format!(
+                "  green{}",
+                if config.theme == "green" {
+                    " (active)"
+                } else {
+                    ""
+                }
+            ));
+            lines[3] = Line::from(format!(
+                "  magenta{}",
+                if config.theme == "magenta" {
+                    " (active)"
+                } else {
+                    ""
+                }
+            ));
+            if config.rules.is_empty() {
+                lines.push(Line::from("  No rules configured."));
+            } else {
+                for rule in config.rules {
+                    lines.push(Line::from(format!("  • {rule}")));
+                }
+            }
+        }
+    } else {
+        lines.push(Line::from("  Open or create an event to configure rules."));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from("Keys: t set theme  r add rule"));
+    frame.render_widget(
+        Paragraph::new(Text::from(lines))
+            .block(ui_block("Settings"))
+            .wrap(Wrap { trim: true }),
+        area,
+    );
+}
+
+#[cfg(any())]
+fn draw_event(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
+    let Some(paths) = &app.event else {
+        frame.render_widget(
+            Paragraph::new("No event selected").block(ui_block("Event")),
+            area,
+        );
+        return;
+    };
+    let config = match read_config(&paths.config) {
+        Ok(config) => config,
+        Err(error) => {
+            frame.render_widget(Paragraph::new(error).block(ui_block("Event")), area);
+            return;
+        }
+    };
+    let mentor = load_mentor(paths).unwrap_or_default();
+    let rows: Vec<Row> = config
+        .teams
+        .iter()
+        .map(|team| {
+            let activity = stats(paths, team);
+            let data = mentor
+                .get(&team.id.to_string())
+                .cloned()
+                .unwrap_or_default();
+            Row::new(vec![
+                Cell::from(format!("{:02}", team.id)),
+                Cell::from(team.name.clone()),
+                Cell::from(team.seat.clone().unwrap_or_else(|| "-".into())),
+                Cell::from(state(paths, team, &activity)),
+                Cell::from(bar(goal_percent(&data))),
+                Cell::from(activity.commits.to_string()),
+                Cell::from(ago(activity.last)),
+                Cell::from(activity.spark.clone()),
+                Cell::from(flags(&activity)),
+                Cell::from(if data.needs { "NEEDS" } else { "-" }),
+            ])
+        })
+        .collect();
+    let mut table_state = TableState::default();
+    if !rows.is_empty() {
+        table_state.select(Some(app.selected.min(rows.len() - 1)));
+    }
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(3),
+            Constraint::Length(18),
+            Constraint::Length(8),
+            Constraint::Length(12),
+            Constraint::Length(18),
+            Constraint::Length(8),
+            Constraint::Length(8),
+            Constraint::Length(13),
+            Constraint::Length(12),
+            Constraint::Length(8),
+        ],
+    )
+    .header(
+        Row::new([
+            "#", "Team", "Seat", "State", "Goals", "Commits", "Last", "12h", "Flags", "Mentor",
+        ])
+        .style(Style::default().add_modifier(Modifier::BOLD)),
+    )
+    .row_highlight_style(Style::default().bg(Color::DarkGray).fg(Color::White))
+    .highlight_symbol("> ")
+    .block(ui_block(format!(
+        "{} — {} | r refresh, f fetch, p pull, k fork, K GitHub fork, m flag",
+        config.event,
+        countdown(&config)
+    )));
+    frame.render_stateful_widget(table, area, &mut table_state);
+}
+
+#[cfg(any())]
+fn draw_team(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
+    let Some(paths) = &app.event else {
+        return;
+    };
+    let Ok(config) = read_config(&paths.config) else {
+        return;
+    };
+    let Some(team_id) = app.team_id else {
+        return;
+    };
+    let Ok(team) = team_by_id(&config, team_id) else {
+        return;
+    };
+    let activity = stats(paths, team);
+    let mentor = load_mentor(paths).unwrap_or_default();
+    let data = mentor
+        .get(&team.id.to_string())
+        .cloned()
+        .unwrap_or_default();
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(5),
+            Constraint::Percentage(38),
+            Constraint::Min(6),
+        ])
+        .split(area);
+    let intro = format!(
+        "{} | {} | {} | {} commits | last {} | {}{}\nMembers: {}",
+        team.name,
+        team.repo,
+        state(paths, team, &activity),
+        activity.commits,
+        ago(activity.last),
+        bar(goal_percent(&data)),
+        if data.needs { " | NEEDS MENTOR" } else { "" },
+        team.members
+            .iter()
+            .map(|member| format!(
+                "{} ({}c)",
+                member.name,
+                match_member(member, &activity.authors)
+            ))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    frame.render_widget(
+        Paragraph::new(intro)
+            .block(ui_block(format!("Team #{:02}", team.id)))
+            .wrap(Wrap { trim: true }),
+        chunks[0],
+    );
+    let goal_items: Vec<ListItem> = data
+        .goals
+        .iter()
+        .enumerate()
+        .map(|(index, goal)| {
+            let prefix = if goal.done { "[x]" } else { "[ ]" };
+            let style = if index == app.goal_index {
+                Style::default().bg(Color::DarkGray)
+            } else {
+                Style::default()
+            };
+            ListItem::new(format!("{prefix} {}", goal.t)).style(style)
+        })
+        .collect();
+    frame.render_widget(
+        List::new(goal_items).block(ui_block("Goals — g add, Space toggle")),
+        chunks[1],
+    );
+    let reference = ref_name(paths, team);
+    let log = if reference.is_empty() {
+        "No commits yet.".into()
+    } else {
+        git(
+            paths,
+            team,
+            &[
+                "log",
+                &reference,
+                "-n",
+                "8",
+                "--date=format-local:%a %H:%M",
+                "--format=%h  %ad  %an: %s",
+            ],
+        )
+        .unwrap_or_else(|error| error)
+    };
+    let notes = data
+        .notes
+        .iter()
+        .take(5)
+        .map(|note| format!("{}  {}", note.ts, note.text))
+        .collect::<Vec<_>>()
+        .join("\n");
+    frame.render_widget(
+        Paragraph::new(Text::from(vec![
+            Line::from(Span::styled(
+                "Recent commits",
+                Style::default().add_modifier(Modifier::BOLD),
+            )),
+            Line::from(log),
+            Line::from(""),
+            Line::from(Span::styled(
+                "Mentor notes",
+                Style::default().add_modifier(Modifier::BOLD),
+            )),
+            Line::from(if notes.is_empty() {
+                "No notes yet.".into()
+            } else {
+                notes
+            }),
+        ]))
+        .block(ui_block("Activity and notes — n add, m flag")),
+        chunks[2],
+    );
+}
+
+struct TerminalGuard;
+
+impl TerminalGuard {
+    fn enter() -> AppResult<Self> {
+        enable_raw_mode().map_err(|e| format!("cannot enable terminal raw mode: {e}"))?;
+        if let Err(error) = execute!(stdout(), EnterAlternateScreen) {
+            let _ = disable_raw_mode();
+            return Err(format!("cannot enter alternate screen: {error}"));
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(stdout(), LeaveAlternateScreen);
+    }
+}
+
+fn current_selection(app: &AppState) -> AppResult<(EventPaths, Config, Team)> {
+    let paths = app
+        .event
+        .as_ref()
+        .ok_or_else(|| "no event selected".to_string())?
+        .clone();
+    let config = read_config(&paths.config)?;
+    let team = team_by_id(&config, app.team_id.ok_or("no team selected")?)?.clone();
+    Ok((paths, config, team))
+}
+
+fn open_event(app: &mut AppState, root: &Path, slug: &str) -> AppResult<()> {
+    let paths = EventPaths::open(root, slug)?;
+    let config = read_config(&paths.config)?;
+    app.event = Some(paths);
+    app.screen = UiScreen::Event;
+    app.selected = 0;
+    app.team_id = config.teams.first().map(|team| team.id);
+    app.team_popup = false;
+    app.status = format!("{} selected", config.event);
+    Ok(())
+}
+
+fn open_event_picker(app: &mut AppState, root: &Path) -> AppResult<()> {
+    let events = list_events(root)?;
+    app.selected = app
+        .event
+        .as_ref()
+        .and_then(|current| events.iter().position(|slug| slug == &current.slug))
+        .unwrap_or(0);
+    app.screen = UiScreen::Home;
+    app.status = "Select an event".into();
+    Ok(())
+}
+
+fn select_event(app: &mut AppState, root: &Path, slug: &str) -> AppResult<()> {
+    let paths = EventPaths::open(root, slug)?;
+    let config = read_config(&paths.config)?;
+    fs::write(root.join(".active-event"), format!("{slug}\n"))
+        .map_err(|error| format!("cannot select event {slug}: {error}"))?;
+    app.event = Some(paths);
+    app.team_id = config.teams.first().map(|team| team.id);
+    app.screen = UiScreen::Dashboard;
+    app.team_popup = false;
+    app.selected = 0;
+    app.goal_index = 0;
+    app.status = format!("Current event: {}", config.event);
+    Ok(())
+}
+
+fn enter_team(app: &mut AppState, id: u8) -> AppResult<()> {
+    let paths = app
+        .event
+        .as_ref()
+        .ok_or_else(|| "no event selected".to_string())?
+        .clone();
+    let config = read_config(&paths.config)?;
+    team_by_id(&config, id)?;
+    app.team_id = Some(id);
+    app.goal_index = 0;
+    app.team_popup = true;
+    app.status = format!("Team #{id:02}");
+    Ok(())
+}
+
+fn selected_team_id(app: &AppState, root: &Path) -> AppResult<u8> {
+    match app.screen {
+        UiScreen::Event => {
+            let paths = app
+                .event
+                .as_ref()
+                .ok_or_else(|| "no event selected".to_string())?;
+            let config = read_config(&paths.config)?;
+            config
+                .teams
+                .get(app.selected)
+                .map(|team| team.id)
+                .ok_or_else(|| "no team selected".into())
+        }
+        UiScreen::Team => app.team_id.ok_or_else(|| "no team selected".into()),
+        UiScreen::Members => member_leaderboard(app)?
+            .get(app.selected)
+            .map(|member| member.team_id)
+            .ok_or_else(|| "no member selected".into()),
+        UiScreen::Teams | UiScreen::Projects | UiScreen::Scores => {
+            let paths = app
+                .event
+                .as_ref()
+                .ok_or_else(|| "no event selected".to_string())?;
+            let config = read_config(&paths.config)?;
+            config
+                .teams
+                .get(app.selected)
+                .map(|team| team.id)
+                .ok_or_else(|| "no team selected".into())
+        }
+        UiScreen::Queue => {
+            let rows = queue_rows(root);
+            rows.get(app.selected)
+                .map(|row| row.id)
+                .ok_or_else(|| "no mentor item selected".into())
+        }
+        UiScreen::Home
+        | UiScreen::Dashboard
+        | UiScreen::Deadlines
+        | UiScreen::Settings => Err("select an event first".into()),
+    }
+}
+
+fn apply_prompt(app: &mut AppState, root: &Path) -> AppResult<()> {
+    let Some((kind, text)) = app.prompt.take() else {
+        return Ok(());
+    };
+    if text.trim().is_empty() {
+        return Ok(());
+    }
+    match kind {
+        PromptKind::Goal | PromptKind::Note => {
+            let paths = app
+                .event
+                .as_ref()
+                .ok_or_else(|| "no event selected".to_string())?;
+            let id = app.team_id.ok_or_else(|| "no team selected".to_string())?;
+            update_mentor(paths, id, |data| {
+                match kind {
+                    PromptKind::Goal => data.goals.push(Goal {
+                        t: text.trim().to_string(),
+                        done: false,
+                    }),
+                    PromptKind::Note => data.notes.insert(
+                        0,
+                        Note {
+                            ts: Local::now().format("%a %H:%M").to_string(),
+                            text: text.trim().to_string(),
+                        },
+                    ),
+                    _ => unreachable!(),
+                }
+                Ok(())
+            })?;
+            app.status = match kind {
+                PromptKind::Goal => "Goal added".into(),
+                PromptKind::Note => "Note added".into(),
+                _ => "Updated".into(),
+            };
+        }
+        PromptKind::EventName => {
+            app.event_draft_name = text.trim().to_string();
+            app.prompt = Some((PromptKind::EventStart, String::new()));
+            app.status = "Enter start time: YYYY-MM-DD HH:MM".into();
+        }
+        PromptKind::EventStart => {
+            app.event_draft_start = text.trim().to_string();
+            app.prompt = Some((PromptKind::EventDeadline, String::new()));
+            app.status = "Enter deadline: YYYY-MM-DD HH:MM".into();
+        }
+        PromptKind::EventDeadline => {
+            app.event_draft_deadline = text.trim().to_string();
+            let mut slug = slugify(&app.event_draft_name);
+            if slug.is_empty() {
+                slug = format!(
+                    "event-{}",
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs()
+                );
+            }
+            create_event(
+                root,
+                &slug,
+                &app.event_draft_name,
+                &app.event_draft_start,
+                &app.event_draft_deadline,
+            )?;
+            open_event(app, root, &slug)?;
+            app.screen = UiScreen::Dashboard;
+            app.status = format!("Event created: {}", app.event_draft_name);
+        }
+        PromptKind::Rule => {
+            let paths = app
+                .event
+                .as_ref()
+                .ok_or_else(|| "no event selected".to_string())?;
+            let mut config = read_config(&paths.config)?;
+            config.rules.push(text.trim().to_string());
+            write_config(&paths.config, &config)?;
+            app.status = "Event rule added".into();
+        }
+        PromptKind::Score => {
+            let paths = app
+                .event
+                .as_ref()
+                .ok_or_else(|| "no event selected".to_string())?;
+            let id = selected_team_id(app, root)?;
+            let nums: Vec<u8> = text
+                .split_whitespace()
+                .map(|s| s.parse::<u8>().map_err(|_| format!("'{s}' is not a number")))
+                .collect::<Result<_, _>>()?;
+            let mut judging = judging::Judging::load(&paths.config)?;
+            let day_idx = app.score_day.min(1);
+            judging.set_day(id, day_idx, &nums)?;
+            judging.save(&paths.config)?;
+            let tot = judging.total(id, day_idx).unwrap_or(0);
+            app.status = format!("Team #{id:02} Day {}: {tot}/{}", day_idx + 1, judging.day_max(day_idx));
+        }
+        PromptKind::OptionValue => {
+            let paths = app
+                .event
+                .as_ref()
+                .ok_or_else(|| "no event selected".to_string())?;
+            let mut judging = judging::Judging::load(&paths.config)?;
+            let idx = app.settings_index;
+            judging.set_field(idx, text.trim())?;
+            judging.save(&paths.config)?;
+            app.status = format!("Setting '{}' updated", judging::field_label(idx));
+        }
+    }
+    Ok(())
+}
+
+fn do_team_action(app: &mut AppState, command: &str, github: bool) -> AppResult<()> {
+    let (paths, _config, team) = current_selection(app)?;
+    let message = match command {
+        "fetch" => fetch_only(&paths, &team).map(|_| "refs fetched".to_string()),
+        "pull" => sync_team(&paths, &team).map(|_| "checkout synced".to_string()),
+        "fork" => fork_team(&paths, &team, github),
+        _ => unreachable!(),
+    }?;
+    app.status = message;
+    Ok(())
+}
+
+fn do_event_action(app: &mut AppState, root: &Path, command: &str, github: bool) -> AppResult<()> {
+    let paths = app
+        .event
+        .as_ref()
+        .ok_or_else(|| "no event selected".to_string())?
+        .clone();
+    let config = read_config(&paths.config)?;
+    if command == "fetch_all" {
+        let mut failed = 0usize;
+        for team in &config.teams {
+            if let Err(error) = fetch_only(&paths, team) {
+                failed += 1;
+                eprintln!("#{:02} {}: {error}", team.id, team.name);
+            }
+        }
+        app.status = if failed == 0 {
+            "All repository refs fetched".into()
+        } else {
+            format!("{failed} fetches failed")
+        };
+        return Ok(());
+    }
+    let id = selected_team_id(app, root)?;
+    let team = team_by_id(&config, id)?;
+    let message = match command {
+        "fetch" => fetch_only(&paths, team).map(|_| "refs fetched".to_string()),
+        "pull" => sync_team(&paths, team).map(|_| "checkout synced".to_string()),
+        "fork" => fork_team(&paths, team, github),
+        _ => unreachable!(),
+    }?;
+    app.status = format!("#{id:02} {message}");
+    Ok(())
+}
+
+fn toggle_flag(paths: &EventPaths, id: u8) -> AppResult<bool> {
+    Ok(update_mentor(paths, id, |data| {
+        data.needs = !data.needs;
+        Ok(())
+    })?
+    .needs)
+}
+
+fn table_item_count(app: &AppState, root: &Path) -> AppResult<usize> {
+    match app.screen {
+        UiScreen::Home => Ok(list_events(root)?.len()),
+        UiScreen::Event => {
+            let Some(paths) = &app.event else {
+                return Ok(0);
+            };
+            Ok(read_config(&paths.config)?.teams.len())
+        }
+        UiScreen::Queue => Ok(current_event_queue(app, root).len()),
+        UiScreen::Members => Ok(member_leaderboard(app)?.len()),
+        UiScreen::Teams | UiScreen::Deadlines | UiScreen::Projects | UiScreen::Scores => {
+            let Some(paths) = &app.event else {
+                return Ok(0);
+            };
+            let config = read_config(&paths.config)?;
+            Ok(match app.screen {
+                UiScreen::Deadlines => agenda::EventChecklist::load(&paths.config).items.len(),
+                UiScreen::Teams | UiScreen::Projects | UiScreen::Scores => config.teams.len(),
+                _ => 0,
+            })
+        }
+        UiScreen::Dashboard | UiScreen::Team | UiScreen::Settings => Ok(0),
+    }
+}
+
+fn move_selection(app: &mut AppState, root: &Path, down: bool) -> AppResult<()> {
+    let count = table_item_count(app, root)?;
+    app.selected = if count == 0 {
+        0
+    } else if down {
+        app.selected.saturating_add(1).min(count - 1)
+    } else {
+        app.selected.min(count - 1).saturating_sub(1)
+    };
+    Ok(())
+}
+
+fn start_score_prompt(app: &mut AppState, id: u8) -> AppResult<()> {
+    let paths = app.event.as_ref().ok_or("no event selected")?;
+    let judging = judging::Judging::load(&paths.config)?;
+    let day_idx = app.score_day.min(1);
+    let current = judging
+        .score(id, day_idx)
+        .map(|s| {
+            judging::day_criteria(day_idx)
+                .iter()
+                .map(|&i| s.values.get(i).copied().unwrap_or(0).to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    app.prompt = Some((PromptKind::Score, current));
+    app.status = format!(
+        "Team #{id:02} Day {}: enter {}",
+        day_idx + 1,
+        judging.criteria_names(day_idx)
+    );
+    Ok(())
+}
+
+fn handle_key(app: &mut AppState, root: &Path, key: KeyEvent) -> AppResult<()> {
+    if let Some((kind, mut text)) = app.prompt.take() {
+        match key.code {
+            KeyCode::Esc => return Ok(()),
+            KeyCode::Enter => {
+                app.prompt = Some((kind, text));
+                apply_prompt(app, root)?;
+            }
+            KeyCode::Backspace => {
+                text.pop();
+                app.prompt = Some((kind, text));
+            }
+            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                text.push(ch);
+                app.prompt = Some((kind, text));
+            }
+            _ => app.prompt = Some((kind, text)),
+        }
+        return Ok(());
+    }
+    if app.help {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('?') => app.help = false,
+            KeyCode::Char('q') => app.quit = true,
+            _ => {}
+        }
+        return Ok(());
+    }
+    if app.team_popup {
+        match key.code {
+            KeyCode::Esc | KeyCode::Backspace => {
+                app.team_popup = false;
+                app.status = "Team dashboard closed".into();
+            }
+            KeyCode::Char('q') => app.quit = true,
+            KeyCode::Char('?') => app.help = true,
+            KeyCode::Up => app.goal_index = app.goal_index.saturating_sub(1),
+            KeyCode::Down => app.goal_index = app.goal_index.saturating_add(1),
+            KeyCode::Char(' ') => {
+                let paths = app.event.as_ref().ok_or("no event selected")?;
+                let id = app.team_id.ok_or("no team selected")?;
+                update_mentor(paths, id, |data| {
+                    let Some(goal) = data.goals.get_mut(app.goal_index) else {
+                        return Err("select a goal first".into());
+                    };
+                    goal.done = !goal.done;
+                    Ok(())
+                })?;
+                app.status = "Goal updated".into();
+            }
+            KeyCode::Char('g') => {
+                app.prompt = Some((PromptKind::Goal, String::new()));
+            }
+            KeyCode::Char('n') => {
+                app.prompt = Some((PromptKind::Note, String::new()));
+            }
+            KeyCode::Char('m') => {
+                let id = app.team_id.ok_or("no team selected")?;
+                let paths = app.event.as_ref().ok_or("no event selected")?;
+                let needed = toggle_flag(paths, id)?;
+                app.status = format!("needs mentor = {needed}");
+            }
+            KeyCode::Char('f') => do_team_action(app, "fetch", false)?,
+            KeyCode::Char('u') => do_team_action(app, "pull", false)?,
+            KeyCode::Char('k') => do_team_action(app, "fork", false)?,
+            KeyCode::Char('p' | 'P') => {
+                let id = app.team_id.ok_or("no team selected")?;
+                let paths = app.event.as_ref().ok_or("no event selected")?;
+                match launch_presentation(&paths.config, id) {
+                    Ok(msg) => app.status = msg,
+                    Err(e) => app.status = e,
+                }
+            }
+            KeyCode::Char('s' | 'L') => {
+                let id = app.team_id.ok_or("no team selected")?;
+                start_score_prompt(app, id)?;
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
+    if matches!(
+        key.code,
+        KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Char('h')
+            | KeyCode::Char('l')
+    ) {
+        let screens = [
+            UiScreen::Dashboard,
+            UiScreen::Members,
+            UiScreen::Teams,
+            UiScreen::Scores,
+            UiScreen::Deadlines,
+            UiScreen::Projects,
+            UiScreen::Settings,
+        ];
+        let current = match app.screen {
+            UiScreen::Home | UiScreen::Dashboard => 0,
+            UiScreen::Members => 1,
+            UiScreen::Teams | UiScreen::Event | UiScreen::Team => 2,
+            UiScreen::Scores => 3,
+            UiScreen::Deadlines => 4,
+            UiScreen::Projects => 5,
+            UiScreen::Settings => 6,
+            UiScreen::Queue => 0,
+        };
+        let previous = matches!(key.code, KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h'));
+        let next = if previous {
+            (current + screens.len() - 1) % screens.len()
+        } else {
+            (current + 1) % screens.len()
+        };
+        app.screen = screens[next];
+        app.selected = 0;
+        app.status = format!("{} tab", next + 1);
+        return Ok(());
+    }
+    if let KeyCode::Char(number @ '1'..='7') = key.code {
+        app.screen = match number {
+            '1' => UiScreen::Dashboard,
+            '2' => UiScreen::Members,
+            '3' => UiScreen::Teams,
+            '4' => UiScreen::Scores,
+            '5' => UiScreen::Deadlines,
+            '6' => UiScreen::Projects,
+            _ => UiScreen::Settings,
+        };
+        app.selected = 0;
+        app.status = format!("{} tab", number);
+        return Ok(());
+    }
+    if key.code == KeyCode::Char('t') {
+        cycle_theme(app)?;
+        return Ok(());
+    }
+    if key.code == KeyCode::Char('R') {
+        let paths = app.event.as_ref().ok_or("no event selected")?;
+        let path = report::generate_text_report(&paths.config)?;
+        app.status = format!("Report saved: {}", path.display());
+        return Ok(());
+    }
+    match (app.screen, key.code) {
+        (_, KeyCode::Char('q')) => app.quit = true,
+        (_, KeyCode::Char('?')) => app.help = true,
+        (
+            UiScreen::Dashboard
+            | UiScreen::Home
+            | UiScreen::Queue
+            | UiScreen::Event
+            | UiScreen::Members
+            | UiScreen::Teams
+            | UiScreen::Deadlines
+            | UiScreen::Projects
+            | UiScreen::Settings,
+            KeyCode::Char('g'),
+        ) => {
+            let count = table_item_count(app, root)?;
+            app.selected = 0;
+            if app.screen == UiScreen::Team {
+                app.goal_index = 0;
+            }
+            if count == 0 {
+                app.selected = 0;
+            }
+        }
+        (_, KeyCode::Char('G')) => {
+            let count = table_item_count(app, root)?;
+            app.selected = count.saturating_sub(1);
+        }
+        (UiScreen::Home | UiScreen::Dashboard, KeyCode::Char('c')) => {
+            app.prompt = Some((PromptKind::EventName, String::new()));
+            app.status = "Create event — enter a name".into();
+        }
+        (UiScreen::Home | UiScreen::Dashboard, KeyCode::Char('m')) => {
+            app.screen = UiScreen::Queue;
+            app.selected = 0;
+        }
+        (UiScreen::Dashboard, KeyCode::Char('e')) => {
+            open_event_picker(app, root)?;
+        }
+        (UiScreen::Home, KeyCode::Down) => {
+            move_selection(app, root, true)?;
+        }
+        (UiScreen::Home, KeyCode::Up) => {
+            move_selection(app, root, false)?;
+        }
+        (UiScreen::Home | UiScreen::Queue, KeyCode::Char('j')) => {
+            move_selection(app, root, true)?;
+        }
+        (UiScreen::Home | UiScreen::Queue, KeyCode::Char('k')) => {
+            move_selection(app, root, false)?;
+        }
+        (UiScreen::Home, KeyCode::Esc | KeyCode::Backspace) => {
+            app.screen = UiScreen::Dashboard;
+            app.selected = 0;
+        }
+        (UiScreen::Home, KeyCode::Enter) => {
+            let events = list_events(root)?;
+            if !events.is_empty() {
+                app.selected = app.selected.min(events.len() - 1);
+            }
+            if let Some(slug) = events.get(app.selected) {
+                select_event(app, root, slug)?;
+            }
+        }
+        (UiScreen::Dashboard, KeyCode::Down)
+        | (UiScreen::Dashboard, KeyCode::Up) => {
+            open_event_picker(app, root)?;
+        }
+        (UiScreen::Dashboard, KeyCode::Enter) => {
+            let slug = app
+                .event
+                .as_ref()
+                .map(|paths| paths.slug.clone())
+                .ok_or("no event selected")?;
+            open_event(app, root, &slug)?;
+        }
+        (UiScreen::Queue, KeyCode::Esc | KeyCode::Backspace) => {
+            app.screen = UiScreen::Home;
+            app.selected = 0;
+        }
+        (UiScreen::Queue, KeyCode::Down) => {
+            move_selection(app, root, true)?;
+        }
+        (UiScreen::Queue, KeyCode::Up) => {
+            move_selection(app, root, false)?;
+        }
+        (UiScreen::Queue, KeyCode::Enter) => {
+            let rows = current_event_queue(app, root);
+            if !rows.is_empty() {
+                app.selected = app.selected.min(rows.len() - 1);
+            }
+            if let Some(row) = rows.get(app.selected) {
+                open_event(app, root, &row.slug)?;
+                enter_team(app, row.id)?;
+            }
+        }
+        (UiScreen::Event, KeyCode::Esc | KeyCode::Backspace) => {
+            app.screen = UiScreen::Dashboard;
+            app.selected = 0;
+        }
+        (UiScreen::Event, KeyCode::Down | KeyCode::Char('j')) => {
+            move_selection(app, root, true)?;
+        }
+        (UiScreen::Event, KeyCode::Up) => {
+            move_selection(app, root, false)?;
+        }
+        (UiScreen::Event, KeyCode::Enter) => {
+            let count = table_item_count(app, root)?;
+            if count > 0 {
+                app.selected = app.selected.min(count - 1);
+            }
+            let id = selected_team_id(app, root)?;
+            enter_team(app, id)?;
+        }
+        (UiScreen::Event, KeyCode::Char('r')) => do_event_action(app, root, "fetch_all", false)?,
+        (UiScreen::Event, KeyCode::Char('f')) => do_event_action(app, root, "fetch", false)?,
+        (UiScreen::Event, KeyCode::Char('p')) => do_event_action(app, root, "pull", false)?,
+        (UiScreen::Event, KeyCode::Char('k')) => do_event_action(app, root, "fork", false)?,
+        (UiScreen::Event, KeyCode::Char('m')) => {
+            let id = selected_team_id(app, root)?;
+            let paths = app.event.as_ref().unwrap();
+            let needed = toggle_flag(paths, id)?;
+            app.status = format!("#{id:02} needs mentor = {needed}");
+        }
+        (UiScreen::Team, KeyCode::Esc | KeyCode::Backspace) => {
+            app.screen = UiScreen::Event;
+            app.selected = 0;
+        }
+        (UiScreen::Team, KeyCode::Down) => {
+            app.goal_index = app.goal_index.saturating_add(1);
+        }
+        (UiScreen::Team, KeyCode::Up) => {
+            app.goal_index = app.goal_index.saturating_sub(1);
+        }
+        (UiScreen::Team, KeyCode::Char(' ')) => {
+            let paths = app.event.as_ref().ok_or("no event selected")?;
+            let id = app.team_id.ok_or("no team selected")?;
+            update_mentor(paths, id, |data| {
+                let Some(goal) = data.goals.get_mut(app.goal_index) else {
+                    return Err("select a goal first".into());
+                };
+                goal.done = !goal.done;
+                Ok(())
+            })?;
+            app.status = "Goal updated".into();
+        }
+        (UiScreen::Team, KeyCode::Char('g')) => {
+            app.prompt = Some((PromptKind::Goal, String::new()));
+        }
+        (UiScreen::Team, KeyCode::Char('n')) => {
+            app.prompt = Some((PromptKind::Note, String::new()));
+        }
+        (UiScreen::Team, KeyCode::Char('m')) => {
+            let id = app.team_id.ok_or("no team selected")?;
+            let paths = app.event.as_ref().ok_or("no event selected")?;
+            let needed = toggle_flag(paths, id)?;
+            app.status = format!("needs mentor = {needed}");
+        }
+        (UiScreen::Team, KeyCode::Char('f')) => do_team_action(app, "fetch", false)?,
+        (UiScreen::Team, KeyCode::Char('u')) => do_team_action(app, "pull", false)?,
+        (UiScreen::Team, KeyCode::Char('s')) => {
+            let id = app.team_id.ok_or("no team selected")?;
+            start_score_prompt(app, id)?;
+        }
+        (UiScreen::Team, KeyCode::Char('p' | 'P')) => {
+            let id = app.team_id.ok_or("no team selected")?;
+            let paths = app.event.as_ref().ok_or("no event selected")?;
+            app.status = launch_presentation(&paths.config, id).unwrap_or_else(|e| e);
+        }
+        (UiScreen::Team, KeyCode::Char('k')) => do_team_action(app, "fork", false)?,
+        (
+            UiScreen::Members | UiScreen::Teams | UiScreen::Projects | UiScreen::Scores,
+            KeyCode::Enter,
+        ) => {
+            let id = selected_team_id(app, root)?;
+            enter_team(app, id)?;
+        }
+        (
+            UiScreen::Members | UiScreen::Teams | UiScreen::Deadlines | UiScreen::Projects | UiScreen::Scores,
+            KeyCode::Down,
+        ) => move_selection(app, root, true)?,
+        (
+            UiScreen::Members | UiScreen::Teams | UiScreen::Deadlines | UiScreen::Projects | UiScreen::Scores,
+            KeyCode::Up,
+        ) => move_selection(app, root, false)?,
+        (
+            UiScreen::Members | UiScreen::Teams | UiScreen::Deadlines | UiScreen::Projects | UiScreen::Scores,
+            KeyCode::Char('j'),
+        ) => move_selection(app, root, true)?,
+        (
+            UiScreen::Members | UiScreen::Teams | UiScreen::Deadlines | UiScreen::Projects | UiScreen::Scores,
+            KeyCode::Char('k'),
+        ) => move_selection(app, root, false)?,
+        (UiScreen::Teams | UiScreen::Scores, KeyCode::Char('P')) => {
+            let id = selected_team_id(app, root)?;
+            let paths = app.event.as_ref().ok_or("no event selected")?;
+            match launch_presentation(&paths.config, id) {
+                Ok(msg) => app.status = msg,
+                Err(e) => app.status = e,
+            }
+        }
+        (UiScreen::Scores, KeyCode::Char('d')) => {
+            app.score_day = if app.score_day == 0 { 1 } else { 0 };
+            app.score_col = judging::PRESENCE;
+            app.status = format!("Switched to Day {}", app.score_day + 1);
+        }
+        (UiScreen::Scores, KeyCode::Char('c')) => {
+            let crit = judging::day_criteria(app.score_day.min(1));
+            let pos = crit.iter().position(|&i| i == app.score_col).map_or(0, |p| (p + 1) % crit.len());
+            app.score_col = crit[pos];
+            let paths = app.event.as_ref().ok_or("no event selected")?;
+            let judging = judging::Judging::load(&paths.config)?;
+            let name = judging.rubric.get(app.score_col).map_or("?", |c| c.name.as_str());
+            app.status = format!("Editing {name} · + / - to change points");
+        }
+        (UiScreen::Scores, KeyCode::Char(ch @ ('+' | '=' | '-'))) => {
+            let id = selected_team_id(app, root)?;
+            let paths = app.event.as_ref().ok_or("no event selected")?;
+            let mut judging = judging::Judging::load(&paths.config)?;
+            let day_idx = app.score_day.min(1);
+            if !judging::day_criteria(day_idx).contains(&app.score_col) {
+                app.score_col = judging::PRESENCE;
+            }
+            let value = judging.adjust(id, day_idx, app.score_col, if ch == '-' { -1 } else { 1 })?;
+            judging.save(&paths.config)?;
+            let name = judging.rubric.get(app.score_col).map_or("?", |c| c.name.as_str());
+            app.status = format!(
+                "Team #{id:02} Day {} {name} = {value} · day total {}/{}",
+                day_idx + 1,
+                judging.total(id, day_idx).unwrap_or(0),
+                judging.day_max(day_idx)
+            );
+        }
+        (UiScreen::Scores, KeyCode::Char('e')) => {
+            let id = selected_team_id(app, root)?;
+            start_score_prompt(app, id)?;
+        }
+        (UiScreen::Deadlines, KeyCode::Char(' ')) => {
+            let paths = app.event.as_ref().ok_or("no event selected")?;
+            let mut checklist = agenda::EventChecklist::load(&paths.config);
+            let done = checklist.toggle(app.selected, &paths.config)?;
+            let title = &checklist.items[app.selected].title;
+            app.status = format!("{} {title}", if done { "[x] done:" } else { "[ ] reopened:" });
+        }
+        (UiScreen::Scores, KeyCode::Char('L')) => {
+            let paths = app.event.as_ref().ok_or("no event selected")?;
+            let mut judging = judging::Judging::load(&paths.config)?;
+            let day_idx = app.score_day.min(1);
+            let cur_lock = judging.locked_count(day_idx) > 0;
+            for ds in judging.scores.values_mut() {
+                ds[day_idx].locked = !cur_lock;
+            }
+            judging.save(&paths.config)?;
+            app.status = if !cur_lock {
+                format!("Day {} scores locked", day_idx + 1)
+            } else {
+                format!("Day {} scores unlocked", day_idx + 1)
+            };
+        }
+        (UiScreen::Settings, KeyCode::Down | KeyCode::Char('j')) => {
+            app.settings_index = (app.settings_index + 1) % judging::field_count();
+        }
+        (UiScreen::Settings, KeyCode::Up | KeyCode::Char('k')) => {
+            app.settings_index = (app.settings_index + judging::field_count() - 1) % judging::field_count();
+        }
+        (UiScreen::Settings, KeyCode::Char('t')) => cycle_theme_by(app, 1)?,
+        (UiScreen::Settings, KeyCode::Enter) => save_theme_choice(app)?,
+        (UiScreen::Settings, KeyCode::Char('b')) => cycle_theme_border(app)?,
+        (UiScreen::Settings, KeyCode::Char('a')) => cycle_theme_accent(app)?,
+        (UiScreen::Settings, KeyCode::Char(' ')) => {
+            let paths = app.event.as_ref().ok_or("no event selected")?;
+            let mut judging = judging::Judging::load(&paths.config)?;
+            let idx = app.settings_index;
+            if judging::is_bool_field(idx) {
+                judging.toggle(idx)?;
+                judging.save(&paths.config)?;
+                app.status = format!("Toggled option '{}'", judging::field_label(idx));
+            } else {
+                app.prompt = Some((PromptKind::OptionValue, judging.field_value(idx)));
+                app.status = format!("Edit {}", judging::field_label(idx));
+            }
+        }
+        (UiScreen::Settings, KeyCode::Char('o')) => {
+            let paths = app.event.as_ref().ok_or("no event selected")?;
+            let judging = judging::Judging::load(&paths.config)?;
+            let idx = app.settings_index;
+            app.prompt = Some((PromptKind::OptionValue, judging.field_value(idx)));
+            app.status = format!("Edit {}", judging::field_label(idx));
+        }
+        (UiScreen::Settings, KeyCode::Char('r')) => {
+            if app.event.is_none() {
+                if let Ok(slug) = pick_event(root, None) {
+                    open_event(app, root, &slug)?;
+                    app.screen = UiScreen::Settings;
+                } else {
+                    app.status = "Create or open an event before adding rules".into();
+                }
+            }
+            if app.event.is_some() {
+                app.prompt = Some((PromptKind::Rule, String::new()));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn theme_config_path() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("hackmgr").join("theme.toml")
+}
+
+fn write_theme_file(path: &Path, file: &ThemeFile) -> AppResult<()> {
+    let directory = path
+        .parent()
+        .ok_or_else(|| "theme file has no parent directory".to_string())?;
+    fs::create_dir_all(directory).map_err(|error| {
+        format!(
+            "cannot create theme config directory {}: {error}",
+            directory.display()
+        )
+    })?;
+    let content = toml::to_string_pretty(file)
+        .map_err(|error| format!("cannot encode theme.toml: {error}"))?;
+    fs::write(path, content).map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
+fn read_theme_file(path: &Path) -> AppResult<(Theme, ThemeFile)> {
+    let content = fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    Theme::from_toml(&content)
+}
+
+fn save_theme_choice(app: &mut AppState) -> AppResult<()> {
+    if std::env::var_os("NO_COLOR").is_some() {
+        app.status = "NO_COLOR is set; theme persistence is disabled".into();
+        return Ok(());
+    }
+    app.theme_file.theme.name = app.theme.name.clone();
+    app.theme_file.theme.border = match app.theme.border_type {
+        ratatui::widgets::BorderType::Rounded => BorderStyle::Rounded,
+        ratatui::widgets::BorderType::Plain => BorderStyle::Plain,
+        ratatui::widgets::BorderType::Double => BorderStyle::Double,
+        _ => BorderStyle::Plain,
+    };
+    write_theme_file(&app.theme_path, &app.theme_file)?;
+    app.theme_error = None;
+    app.status = format!("Theme saved: {}", app.theme.name);
+    Ok(())
+}
+
+fn cycle_theme(app: &mut AppState) -> AppResult<()> {
+    cycle_theme_by(app, 1)
+}
+
+fn cycle_theme_by(app: &mut AppState, direction: i32) -> AppResult<()> {
+    if std::env::var_os("NO_COLOR").is_some() {
+        app.status = "NO_COLOR is set; monochrome theme remains active".into();
+        return Ok(());
+    }
+    let current = Theme::NAMES
+        .iter()
+        .position(|name| *name == app.theme.name)
+        .unwrap_or(0) as i32;
+    let next = (current + direction).rem_euclid(Theme::NAMES.len() as i32) as usize;
+    app.theme_file.theme.name = Theme::NAMES[next].into();
+    app.theme = Theme::from_file(&app.theme_file)?;
+    save_theme_choice(app)
+}
+
+fn cycle_theme_accent(app: &mut AppState) -> AppResult<()> {
+    if std::env::var_os("NO_COLOR").is_some() {
+        app.status = "NO_COLOR is set; monochrome theme remains active".into();
+        return Ok(());
+    }
+    let current = app
+        .theme_file
+        .theme
+        .accent
+        .as_deref()
+        .unwrap_or_default();
+    let index = Theme::ACCENTS
+        .iter()
+        .position(|accent| *accent == current)
+        .unwrap_or(0);
+    let next = Theme::ACCENTS[(index + 1) % Theme::ACCENTS.len()];
+    app.theme_file.theme.accent = if next.is_empty() {
+        None
+    } else {
+        Some(next.into())
+    };
+    app.theme_file.colors.accent = None;
+    app.theme = Theme::from_file(&app.theme_file)?;
+    save_theme_choice(app)
+}
+
+fn cycle_theme_border(app: &mut AppState) -> AppResult<()> {
+    if std::env::var_os("NO_COLOR").is_some() {
+        app.status = "NO_COLOR is set; monochrome theme remains active".into();
+        return Ok(());
+    }
+    app.theme_file.theme.border = match app.theme_file.theme.border {
+        BorderStyle::Rounded => BorderStyle::Plain,
+        BorderStyle::Plain => BorderStyle::Double,
+        BorderStyle::Double => BorderStyle::Rounded,
+    };
+    app.theme.border_type = app.theme_file.theme.border.into();
+    save_theme_choice(app)
+}
+
+fn run_tui(root: &Path, initial_event: Option<&str>) -> AppResult<()> {
+    let theme_path = theme_config_path();
+    let mut startup_status = "Dashboard".to_string();
+    let mut startup_theme_error = None;
+    if !theme_path.exists() {
+        let file = ThemeFile::default();
+        write_theme_file(&theme_path, &file)?;
+    }
+    let no_color = std::env::var_os("NO_COLOR").is_some();
+    let (theme, theme_file) = if no_color {
+        match read_theme_file(&theme_path) {
+            Ok((_, file)) => (Theme::monochrome(), file),
+            Err(error) => {
+                startup_status = error.clone();
+                startup_theme_error = Some(error);
+                (Theme::monochrome(), ThemeFile::default())
+            }
+        }
+    } else {
+        match read_theme_file(&theme_path) {
+            Ok((theme, file)) => (theme, file),
+            Err(error) => {
+                startup_status = error.clone();
+                startup_theme_error = Some(error);
+                let file = ThemeFile::default();
+                (Theme::from_file(&file)?, file)
+            }
+        }
+    };
+    let mut app = AppState {
+        screen: UiScreen::Dashboard,
+        event: None,
+        selected: 0,
+        team_id: None,
+        team_popup: false,
+        goal_index: 0,
+        prompt: None,
+        event_draft_name: String::new(),
+        event_draft_start: String::new(),
+        event_draft_deadline: String::new(),
+        status: startup_status.clone(),
+        quit: false,
+        help: false,
+        theme,
+        theme_file,
+        theme_path: theme_path.clone(),
+        theme_error: startup_theme_error,
+        score_day: 0,
+        score_col: judging::PRESENCE,
+        settings_index: 0,
+    };
+    if let Some(slug) = initial_event {
+        open_event(&mut app, root, slug)?;
+        app.screen = UiScreen::Dashboard;
+    } else if let Ok(slug) = pick_event(root, None) {
+        open_event(&mut app, root, &slug)?;
+        app.screen = UiScreen::Dashboard;
+    }
+    if startup_status != "Dashboard" {
+        app.status = startup_status;
+    }
+    let (theme_sender, theme_receiver) = mpsc::channel();
+    let callback_sender = theme_sender;
+    let theme_name = theme_path.file_name().map(|name| name.to_os_string());
+    let mut watcher: RecommendedWatcher =
+        notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+            // Only real changes to the theme file. Reacting to reads made every reload
+            // trigger the next one, which froze the UI at 150% CPU.
+            let message = match result {
+                Ok(event) if !(event.kind.is_modify() || event.kind.is_create()) => return,
+                Ok(event) if !event.paths.iter().any(|p| p.file_name() == theme_name.as_deref()) => return,
+                Ok(_) => Ok(()),
+                Err(error) => Err(format!("theme watcher: {error}")),
+            };
+            let _ = callback_sender.send(message);
+        })
+        .map_err(|error| format!("cannot watch theme file: {error}"))?;
+    let watch_path = theme_path
+        .parent()
+        .ok_or_else(|| "theme file has no parent directory".to_string())?;
+    watcher
+        .watch(watch_path, RecursiveMode::NonRecursive)
+        .map_err(|error| format!("cannot watch {}: {error}", watch_path.display()))?;
+    let _guard = TerminalGuard::enter()?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))
+        .map_err(|e| format!("cannot initialize terminal: {e}"))?;
+    terminal
+        .clear()
+        .map_err(|e| format!("cannot clear terminal: {e}"))?;
+    let mut redraw = true;
+    let mut last_draw = Instant::now();
+    while !app.quit {
+        // Drain the queue and reload once: an editor save can fire several events.
+        if let Some(result) = theme_receiver.try_iter().last() {
+            match result {
+                Ok(()) => match read_theme_file(&theme_path) {
+                    Ok((theme, file)) => {
+                        if std::env::var_os("NO_COLOR").is_none() {
+                            app.theme = theme;
+                            app.theme_file = file;
+                            app.status = format!("Theme reloaded: {}", app.theme.name);
+                        }
+                        app.theme_error = None;
+                        redraw = true;
+                    }
+                    Err(error) => {
+                        app.status = error.clone();
+                        app.theme_error = Some(error);
+                        redraw = true;
+                    }
+                },
+                Err(error) => {
+                    app.status = error.clone();
+                    app.theme_error = Some(error);
+                    redraw = true;
+                }
+            }
+        }
+        if redraw || last_draw.elapsed() >= Duration::from_millis(150) {
+            terminal
+                .draw(|frame| draw_ui(frame, &app, root))
+                .map_err(|e| format!("terminal draw failed: {e}"))?;
+            redraw = false;
+            last_draw = Instant::now();
+        }
+        if event::poll(Duration::from_millis(150)).map_err(|e| e.to_string())? {
+            if let Event::Key(key) = event::read().map_err(|e| e.to_string())? {
+                if key.kind == crossterm::event::KeyEventKind::Press {
+                    if let Err(error) = handle_key(&mut app, root, key) {
+                        app.status = error;
+                    }
+                    redraw = true;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn main_result() -> AppResult<()> {
+    let cli = Cli::parse();
+    let root = project_root()?;
+    match cli.command {
+        Some(Commands::Init) => initialize(&root),
+        Some(Commands::Event { command }) => event_command(&root, command),
+        Some(Commands::Queue) => {
+            for row in queue_rows(&root) {
+                println!(
+                    "{} {:<16} #{:02} {:<16} {:<11} {} notes:{}",
+                    if row.needs { "!" } else { " " },
+                    row.slug,
+                    row.id,
+                    row.team,
+                    row.state,
+                    bar(row.progress),
+                    row.notes
+                );
+            }
+            Ok(())
+        }
+        Some(command) => {
+            let slug = pick_event(&root, cli.event.as_deref())?;
+            let paths = EventPaths::open(&root, &slug)?;
+            match command {
+                Commands::Team(args) => team_command(&paths, args),
+                Commands::Member(args) => member_command(&paths, args),
+                Commands::Setup => setup_or_sync(&paths, None),
+                Commands::Sync(args) => setup_or_sync(&paths, args.id),
+                Commands::Status => status_command(&paths),
+                Commands::Watch(args) => {
+                    if args.every == 0 {
+                        return Err("--every must be at least 1".into());
+                    }
+                    watch(&paths, args.id, args.every)
+                }
+                Commands::Ids => {
+                    let config = read_config(&paths.config)?;
+                    for team in config.teams {
+                        println!("{}", team.id);
+                    }
+                    Ok(())
+                }
+                Commands::Tui => run_tui(&root, None),
+                Commands::Goal(args) => cli_goal(&paths, args.id, args.op, args.arg),
+                Commands::Note(args) => cli_note(&paths, args.id, args.arg),
+                Commands::Flag { id } => cli_flag(&paths, id),
+                Commands::Fetch(args) => cli_fetch_pull_fork(&paths, args.id, "fetch", false),
+                Commands::Pull(args) => cli_fetch_pull_fork(&paths, args.id, "pull", false),
+                Commands::Fork(args) => cli_fetch_pull_fork(&paths, args.id, "fork", args.github),
+                Commands::Present { id } => {
+                    let msg = launch_presentation(&paths.config, id)?;
+                    println!("{msg}");
+                    Ok(())
+                }
+                Commands::Score(args) => cli_score(&paths, args),
+                Commands::Init | Commands::Event { .. } | Commands::Queue => unreachable!(),
+            }
+        }
+        None => run_tui(&root, None),
+    }
+}
+
+fn main() {
+    if let Err(error) = main_result() {
+        eprintln!("hackmgr: {error}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod leaderboard_tests {
+    use super::*;
+
+    #[test]
+    fn member_contributions_match_name_and_github_handle() {
+        let mut activity = Stats::default();
+        activity.authors.insert("Malak Abbaci".into(), 3);
+        activity.authors.insert("malak-dev".into(), 2);
+        activity.authors.insert("Another Person".into(), 7);
+        activity.author_last.insert("Malak Abbaci".into(), 100);
+        activity.author_last.insert("malak-dev".into(), 200);
+        let member = Member {
+            name: "Malak Abbaci".into(),
+            github: "@malak-dev".into(),
+        };
+
+        assert_eq!(member_commit_summary(&activity, &member), (5, Some(200)));
+    }
+
+    #[test]
+    fn leaderboard_sorts_by_commits_then_latest_commit() {
+        let mut members = vec![
+            MemberContribution {
+                team_id: 1,
+                team_name: "One".into(),
+                name: "Older".into(),
+                github: String::new(),
+                commits: 4,
+                last: Some(100),
+            },
+            MemberContribution {
+                team_id: 2,
+                team_name: "Two".into(),
+                name: "Most commits".into(),
+                github: String::new(),
+                commits: 5,
+                last: Some(50),
+            },
+            MemberContribution {
+                team_id: 3,
+                team_name: "Three".into(),
+                name: "Newer".into(),
+                github: String::new(),
+                commits: 4,
+                last: Some(200),
+            },
+        ];
+
+        sort_member_contributions(&mut members);
+
+        assert_eq!(
+            members
+                .iter()
+                .map(|member| member.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Most commits", "Newer", "Older"]
+        );
+    }
+}

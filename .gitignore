@@ -1,0 +1,12 @@
+/teams.json
+/repos/
+/hooks/
+/.active-event
+/mentor.json
+/events/
+/forks/
+/target/
+.env
+web/.env.local
+web/node_modules/
+web/.next/
