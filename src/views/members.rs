@@ -51,6 +51,6 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         rows,
         ["Rank", "Team", "Member", "GitHub", "Commits", "Last Active"],
         Some(app.selected),
-        "Members leaderboard · commits, then latest activity · r export report",
+        "Members leaderboard · commits, then latest activity · r refresh · R report",
     );
 }
