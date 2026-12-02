@@ -29,7 +29,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                     n => format!("#{n}"),
                 }
             };
-            Row::new(vec![
+            (member_key(&member), vec![
                 Cell::from(rank_text).style(Style::default().fg(app.theme.accent2).add_modifier(Modifier::BOLD)),
                 Cell::from(format!("#{:02} {}", member.team_id, member.team_name)),
                 Cell::from(member.name),

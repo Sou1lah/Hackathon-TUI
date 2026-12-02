@@ -15,7 +15,7 @@ pub(super) fn draw_events(frame: &mut Frame<'_>, app: &AppState, root: &Path, ar
                             .is_some_and(|data| !data.goals.is_empty())
                     })
                 });
-                Row::new(vec![
+                (String::new(), vec![
                     Cell::from(slug.clone()),
                     Cell::from(config.event),
                     Cell::from(config.start),
@@ -44,7 +44,7 @@ pub(super) fn draw_events(frame: &mut Frame<'_>, app: &AppState, root: &Path, ar
                     })),
                 ])
             }
-            Err(error) => Row::new(vec![
+            Err(error) => (String::new(), vec![
                 Cell::from(slug.clone()),
                 Cell::from(error),
                 Cell::from(""),
@@ -96,7 +96,7 @@ pub(super) fn draw_event(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
             let activity = stats(paths, team);
             let data = mentor.get(&team.id.to_string()).cloned().unwrap_or_default();
             let team_state = state(paths, team, &activity);
-            Row::new(vec![
+            (String::new(), vec![
                 Cell::from(format!("{:02}", team.id)),
                 Cell::from(team.name.clone()),
                 Cell::from(team.seat.clone().unwrap_or_else(|| "-".into())),
@@ -132,7 +132,7 @@ pub(super) fn draw_event(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         area,
         rows,
         [
-            "#", "Team", "Seat", "State", "Goals", "Commits", "Last", "12h", "Flags", "Needs",
+            "ID", "Team", "Seat", "State", "Goals", "Commits", "Last", "12h", "Flags", "Needs",
         ],
         Some(app.selected),
         &title,

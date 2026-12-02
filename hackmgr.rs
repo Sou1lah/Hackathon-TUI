@@ -14,7 +14,7 @@ use std::{
     io::{self, Write, stdout},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::mpsc,
+    sync::{Mutex, mpsc},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -31,6 +31,10 @@ mod judging;
 mod agenda;
 #[path = "src/report.rs"]
 mod report;
+#[path = "src/dbsync.rs"]
+mod dbsync;
+#[path = "src/backup.rs"]
+mod backup;
 
 use theme::{BorderStyle, Theme, ThemeFile};
 
@@ -67,6 +71,9 @@ struct Team {
     seat: Option<String>,
     #[serde(default)]
     phone: Option<String>,
+    /// Registration database id, set once the team is linked to a database row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    db_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +89,9 @@ struct Config {
     theme: String,
     #[serde(default)]
     rules: Vec<String>,
+    /// Pull accepted teams from the registration database while the TUI runs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    db_sync: bool,
 }
 
 impl Default for Config {
@@ -94,6 +104,7 @@ impl Default for Config {
             fetch_every_sec: 60,
             theme: "cyan".into(),
             rules: Vec::new(),
+            db_sync: false,
             teams: (1..=MAX_TEAMS)
                 .map(|id| Team {
                     id,
@@ -217,6 +228,21 @@ enum PromptKind {
     Rule,
     Score,
     OptionValue,
+    /// Repository URL for the given team id.
+    RepoUrl(u8),
+}
+
+/// Results from background threads, applied on the UI thread.
+enum BgEvent {
+    Db(Result<(Vec<dbsync::RemoteTeam>, String), String>),
+    Repo { team_id: u8, url: String, result: Result<String, String> },
+    Refreshed(Result<String, String>),
+}
+
+/// Database sync state shown in the top bar.
+struct DbStatus {
+    ok: bool,
+    at: Instant,
 }
 
 struct AppState {
@@ -241,6 +267,74 @@ struct AppState {
     /// Rubric index focused for +/- point editing on the Scores tab.
     score_col: usize,
     settings_index: usize,
+    /// Live row filter for table tabs, typed after `/`.
+    filter: String,
+    filter_typing: bool,
+    bg_tx: mpsc::Sender<BgEvent>,
+    /// Long-running background job shown with a spinner in the footer.
+    busy: Option<String>,
+    db: Option<DbStatus>,
+    /// Asks the database thread to poll now instead of waiting for the next interval.
+    db_wake: Option<mpsc::Sender<()>>,
+    last_backup: Instant,
+}
+
+/// Tabs whose table can be filtered with `/`.
+fn filterable(screen: UiScreen) -> bool {
+    matches!(
+        screen,
+        UiScreen::Members | UiScreen::Teams | UiScreen::Scores | UiScreen::Deadlines | UiScreen::Projects
+    )
+}
+
+/// Case-insensitive substring match; an empty filter matches everything.
+fn matches_filter(filter: &str, key: &str) -> bool {
+    filter.is_empty() || key.to_lowercase().contains(&filter.to_lowercase())
+}
+
+/// Text a team row is searched by on the Teams, Projects and Scores tabs.
+fn team_key(paths: &EventPaths, team: &Team) -> String {
+    let members: Vec<String> = team
+        .members
+        .iter()
+        .map(|member| format!("{} {}", member.name, member.github))
+        .collect();
+    format!(
+        "#{:02} {} {} {} {} {} {} {}",
+        team.id,
+        team.name,
+        team.project.as_deref().unwrap_or(""),
+        team.seat.as_deref().unwrap_or(""),
+        team.phone.as_deref().unwrap_or(""),
+        team.repo,
+        state(paths, team, &stats(paths, team)),
+        members.join(" ")
+    )
+}
+
+fn member_key(member: &MemberContribution) -> String {
+    format!("#{:02} {} {} {}", member.team_id, member.team_name, member.name, member.github)
+}
+
+/// Searches the day heading as shown on screen (derived from the event start), not the stored day name.
+fn checklist_key(item: &agenda::ChecklistItem, start: &str) -> String {
+    format!(
+        "{} {} {} {}",
+        agenda::day_heading(start, item.day_idx),
+        item.time,
+        item.title,
+        if item.done { "done" } else { "open" }
+    )
+}
+
+/// Teams of the active event that pass the current filter, in file order.
+fn visible_teams(app: &AppState, paths: &EventPaths) -> AppResult<Vec<Team>> {
+    let config = read_config(&paths.config)?;
+    Ok(config
+        .teams
+        .into_iter()
+        .filter(|team| matches_filter(&app.filter, &team_key(paths, team)))
+        .collect())
 }
 
 #[derive(Debug, Clone)]
@@ -357,6 +451,8 @@ enum Commands {
         id: u8,
     },
     Score(ScoreCliArgs),
+    /// Snapshot the event's data files into <event>/backups/ now
+    Backup,
 }
 
 #[derive(Args)]
@@ -628,7 +724,35 @@ fn team_by_id_mut(config: &mut Config, id: u8) -> AppResult<&mut Team> {
         .ok_or_else(|| format!("no team with id {id}"))
 }
 
+// The TUI redraws every 150 ms and several panels read every team's history, so read-only
+// queries are cached briefly instead of spawning git per team per frame.
+static GIT_CACHE: Mutex<BTreeMap<String, (Instant, AppResult<String>)>> = Mutex::new(BTreeMap::new());
+const GIT_CACHE_TTL: Duration = Duration::from_secs(5);
+
+fn clear_git_cache() {
+    GIT_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+fn git_cached(paths: &EventPaths, team: &Team, args: &[&str]) -> AppResult<String> {
+    let key = format!("{}\0{}", paths.repo_dir(team).display(), args.join("\0"));
+    if let Some((at, result)) = GIT_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        if at.elapsed() < GIT_CACHE_TTL {
+            return result.clone();
+        }
+    }
+    let result = git(paths, team, args);
+    GIT_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, (Instant::now(), result.clone()));
+    result
+}
+
 fn git(paths: &EventPaths, team: &Team, args: &[&str]) -> AppResult<String> {
+    // Anything that is not a pure read may change history: drop cached reads.
+    if !matches!(args.first(), Some(&("log" | "symbolic-ref" | "rev-parse"))) {
+        clear_git_cache();
+    }
     let dir = paths.repo_dir(team);
     let mut command = Command::new("git");
     command
@@ -653,6 +777,7 @@ fn git(paths: &EventPaths, team: &Team, args: &[&str]) -> AppResult<String> {
 }
 
 fn run_git_at(dir: &Path, args: &[&str]) -> AppResult<String> {
+    clear_git_cache();
     let output = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -861,7 +986,7 @@ fn fetch_only(paths: &EventPaths, team: &Team) -> AppResult<()> {
 }
 
 fn ref_name(paths: &EventPaths, team: &Team) -> String {
-    git(
+    git_cached(
         paths,
         team,
         &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
@@ -875,7 +1000,7 @@ fn stats(paths: &EventPaths, team: &Team) -> Stats {
     if reference.is_empty() {
         return result;
     }
-    let log = match git(
+    let log = match git_cached(
         paths,
         team,
         &[
@@ -2253,7 +2378,9 @@ fn selected_team_id(app: &AppState, root: &Path) -> AppResult<u8> {
         }
         UiScreen::Team => app.team_id.ok_or_else(|| "no team selected".into()),
         UiScreen::Members => member_leaderboard(app)?
-            .get(app.selected)
+            .into_iter()
+            .filter(|member| matches_filter(&app.filter, &member_key(member)))
+            .nth(app.selected)
             .map(|member| member.team_id)
             .ok_or_else(|| "no member selected".into()),
         UiScreen::Teams | UiScreen::Projects | UiScreen::Scores => {
@@ -2261,9 +2388,7 @@ fn selected_team_id(app: &AppState, root: &Path) -> AppResult<u8> {
                 .event
                 .as_ref()
                 .ok_or_else(|| "no event selected".to_string())?;
-            let config = read_config(&paths.config)?;
-            config
-                .teams
+            visible_teams(app, paths)?
                 .get(app.selected)
                 .map(|team| team.id)
                 .ok_or_else(|| "no team selected".into())
@@ -2289,6 +2414,13 @@ fn apply_prompt(app: &mut AppState, root: &Path) -> AppResult<()> {
         return Ok(());
     }
     match kind {
+        PromptKind::RepoUrl(team_id) => {
+            // Keep the prompt open on a bad URL so it can be fixed in place.
+            if let Err(error) = start_repo_check(app, team_id, &text) {
+                app.prompt = Some((kind, text));
+                return Err(format!("✗ {}", error.trim_start_matches("✗ ")));
+            }
+        }
         PromptKind::Goal | PromptKind::Note => {
             let paths = app
                 .event
@@ -2457,16 +2589,24 @@ fn table_item_count(app: &AppState, root: &Path) -> AppResult<usize> {
             Ok(read_config(&paths.config)?.teams.len())
         }
         UiScreen::Queue => Ok(current_event_queue(app, root).len()),
-        UiScreen::Members => Ok(member_leaderboard(app)?.len()),
+        UiScreen::Members => Ok(member_leaderboard(app)?
+            .iter()
+            .filter(|member| matches_filter(&app.filter, &member_key(member)))
+            .count()),
         UiScreen::Teams | UiScreen::Deadlines | UiScreen::Projects | UiScreen::Scores => {
             let Some(paths) = &app.event else {
                 return Ok(0);
             };
-            let config = read_config(&paths.config)?;
             Ok(match app.screen {
-                UiScreen::Deadlines => agenda::EventChecklist::load(&paths.config).items.len(),
-                UiScreen::Teams | UiScreen::Projects | UiScreen::Scores => config.teams.len(),
-                _ => 0,
+                UiScreen::Deadlines => {
+                    let start = read_config(&paths.config)?.start;
+                    agenda::EventChecklist::load(&paths.config)
+                        .items
+                        .iter()
+                        .filter(|item| matches_filter(&app.filter, &checklist_key(item, &start)))
+                        .count()
+                }
+                _ => visible_teams(app, paths)?.len(),
             })
         }
         UiScreen::Dashboard | UiScreen::Team | UiScreen::Settings => Ok(0),
@@ -2536,6 +2676,11 @@ fn handle_key(app: &mut AppState, root: &Path, key: KeyEvent) -> AppResult<()> {
         }
         return Ok(());
     }
+    if key.code == KeyCode::F(5)
+        || (key.code == KeyCode::Char('r') && key.modifiers.contains(KeyModifiers::CONTROL))
+    {
+        return start_refresh(app);
+    }
     if app.team_popup {
         match key.code {
             KeyCode::Esc | KeyCode::Backspace => {
@@ -2589,6 +2734,46 @@ fn handle_key(app: &mut AppState, root: &Path, key: KeyEvent) -> AppResult<()> {
         }
         return Ok(());
     }
+    if app.filter_typing {
+        match key.code {
+            KeyCode::Esc => {
+                app.filter.clear();
+                app.filter_typing = false;
+                app.status = "Filter cleared".into();
+            }
+            KeyCode::Enter => {
+                app.filter_typing = false;
+                app.status = if app.filter.is_empty() {
+                    "Filter cleared".into()
+                } else {
+                    format!("Filter: {}  (/ edit, Esc clear)", app.filter)
+                };
+            }
+            KeyCode::Backspace => {
+                app.filter.pop();
+                app.selected = 0;
+            }
+            KeyCode::Up => move_selection(app, root, false)?,
+            KeyCode::Down => move_selection(app, root, true)?,
+            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.filter.push(ch);
+                app.selected = 0;
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
+    if filterable(app.screen) && key.code == KeyCode::Char('/') {
+        app.filter_typing = true;
+        app.status = "Type to filter · Enter keep · Esc clear".into();
+        return Ok(());
+    }
+    if filterable(app.screen) && !app.filter.is_empty() && key.code == KeyCode::Esc {
+        app.filter.clear();
+        app.selected = 0;
+        app.status = "Filter cleared".into();
+        return Ok(());
+    }
     if matches!(
         key.code,
         KeyCode::Tab
@@ -2625,6 +2810,7 @@ fn handle_key(app: &mut AppState, root: &Path, key: KeyEvent) -> AppResult<()> {
         };
         app.screen = screens[next];
         app.selected = 0;
+        app.filter.clear();
         app.status = format!("{} tab", next + 1);
         return Ok(());
     }
@@ -2639,6 +2825,7 @@ fn handle_key(app: &mut AppState, root: &Path, key: KeyEvent) -> AppResult<()> {
             _ => UiScreen::Settings,
         };
         app.selected = 0;
+        app.filter.clear();
         app.status = format!("{} tab", number);
         return Ok(());
     }
@@ -2885,15 +3072,33 @@ fn handle_key(app: &mut AppState, root: &Path, key: KeyEvent) -> AppResult<()> {
                 judging.day_max(day_idx)
             );
         }
+        (UiScreen::Projects | UiScreen::Teams, KeyCode::Char('a')) => {
+            if app.busy.is_some() {
+                return Err("wait for the current repository check to finish".into());
+            }
+            let id = selected_team_id(app, root)?;
+            let paths = app.event.as_ref().ok_or("no event selected")?;
+            let current = team_by_id(&read_config(&paths.config)?, id)?.repo.clone();
+            app.prompt = Some((PromptKind::RepoUrl(id), current));
+        }
         (UiScreen::Scores, KeyCode::Char('e')) => {
             let id = selected_team_id(app, root)?;
             start_score_prompt(app, id)?;
         }
         (UiScreen::Deadlines, KeyCode::Char(' ')) => {
             let paths = app.event.as_ref().ok_or("no event selected")?;
+            let start = read_config(&paths.config)?.start;
             let mut checklist = agenda::EventChecklist::load(&paths.config);
-            let done = checklist.toggle(app.selected, &paths.config)?;
-            let title = &checklist.items[app.selected].title;
+            let index = checklist
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| matches_filter(&app.filter, &checklist_key(item, &start)))
+                .nth(app.selected)
+                .map(|(index, _)| index)
+                .ok_or("no checklist item selected")?;
+            let done = checklist.toggle(index, &paths.config)?;
+            let title = &checklist.items[index].title;
             app.status = format!("{} {title}", if done { "[x] done:" } else { "[ ] reopened:" });
         }
         (UiScreen::Scores, KeyCode::Char('L')) => {
@@ -3065,6 +3270,278 @@ fn cycle_theme_border(app: &mut AppState) -> AppResult<()> {
     save_theme_choice(app)
 }
 
+const DB_POLL: Duration = Duration::from_secs(20);
+const BACKUP_EVERY: Duration = Duration::from_secs(10 * 60);
+
+/// Folder holding the event's data files, and the files worth backing up.
+fn event_data_files(paths: &EventPaths) -> (PathBuf, Vec<PathBuf>) {
+    let dir = paths.config.parent().unwrap_or(Path::new(".")).to_path_buf();
+    let files = vec![
+        paths.config.clone(),
+        paths.mentor.clone(),
+        dir.join("judging.json"),
+        dir.join("checklist.json"),
+        dir.join("backups").join(REGISTRATIONS_MIRROR),
+    ];
+    (dir, files)
+}
+
+/// Local copy of the last registrations reply, so the data survives without the database.
+const REGISTRATIONS_MIRROR: &str = "registrations-latest.json";
+
+fn backup_event(paths: &EventPaths) -> AppResult<Option<PathBuf>> {
+    let (dir, files) = event_data_files(paths);
+    backup::snapshot(&dir, &files)
+}
+
+fn save_registrations_mirror(paths: &EventPaths, raw: &str) -> AppResult<()> {
+    let (dir, _) = event_data_files(paths);
+    let path = dir.join("backups").join(REGISTRATIONS_MIRROR);
+    if fs::read_to_string(&path).ok().as_deref() == Some(raw) {
+        return Ok(());
+    }
+    fs::create_dir_all(dir.join("backups")).map_err(|e| format!("cannot create backups folder: {e}"))?;
+    fs::write(&path, raw).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// Timed snapshot; quiet unless it fails.
+fn auto_backup(app: &mut AppState) {
+    app.last_backup = Instant::now();
+    if let Some(paths) = app.event.as_ref() {
+        if let Err(error) = backup_event(paths) {
+            app.status = format!("✗ auto backup failed: {error}");
+        }
+    }
+}
+
+/// Re-polls the database and syncs every team repo in the background, then reports new commits.
+fn start_refresh(app: &mut AppState) -> AppResult<()> {
+    if let Some(job) = &app.busy {
+        return Err(format!("busy: {job}"));
+    }
+    let paths = app.event.clone().ok_or("no event selected")?;
+    let teams: Vec<Team> = read_config(&paths.config)?
+        .teams
+        .into_iter()
+        .filter(|team| !team.repo.trim().is_empty())
+        .collect();
+    if let Some(wake) = &app.db_wake {
+        let _ = wake.send(());
+    }
+    app.busy = Some(format!(
+        "Refreshing {}{} repo{}…",
+        if app.db_wake.is_some() { "registrations and " } else { "" },
+        teams.len(),
+        if teams.len() == 1 { "" } else { "s" }
+    ));
+    let sender = app.bg_tx.clone();
+    thread::spawn(move || {
+        clear_git_cache();
+        let mut gained = Vec::new();
+        let mut failed = Vec::new();
+        for team in &teams {
+            let before = stats(&paths, team).commits;
+            match sync_team(&paths, team) {
+                Ok(()) => {
+                    let after = stats(&paths, team).commits;
+                    if after > before {
+                        gained.push(format!("{} +{}", team.name, after - before));
+                    }
+                }
+                Err(_) => failed.push(format!("#{:02}", team.id)),
+            }
+        }
+        let new_commits: usize = gained
+            .iter()
+            .filter_map(|entry| entry.rsplit('+').next()?.parse::<usize>().ok())
+            .sum();
+        let mut message = format!(
+            "✓ refreshed {} repo{} · {new_commits} new commit{}",
+            teams.len() - failed.len(),
+            if teams.len() - failed.len() == 1 { "" } else { "s" },
+            if new_commits == 1 { "" } else { "s" }
+        );
+        if !gained.is_empty() {
+            message.push_str(&format!(" ({})", gained.join(", ")));
+        }
+        if !failed.is_empty() {
+            message = format!("{message} · ✗ failed: {}", failed.join(" "));
+        }
+        let _ = sender.send(BgEvent::Refreshed(Ok(message)));
+    });
+    Ok(())
+}
+
+fn apply_bg_event(app: &mut AppState, event: BgEvent) {
+    match event {
+        BgEvent::Db(result) => {
+            let was_ok = app.db.as_ref().map(|db| db.ok);
+            let outcome = result.and_then(|(remote, raw)| {
+                let Some(paths) = app.event.as_ref() else {
+                    return Ok(None);
+                };
+                let mut config = read_config(&paths.config)?;
+                if !config.db_sync {
+                    return Ok(None);
+                }
+                save_registrations_mirror(paths, &raw)?;
+                let report = dbsync::merge(&mut config, &remote);
+                if report.changed() {
+                    // Keep the state from before the merge.
+                    backup_event(paths)?;
+                    write_config(&paths.config, &config)?;
+                }
+                Ok(Some(report))
+            });
+            match outcome {
+                // Event without `db_sync`: nothing to show.
+                Ok(None) => app.db = None,
+                Ok(Some(report)) => {
+                    app.db = Some(DbStatus { ok: true, at: Instant::now() });
+                    if !report.added.is_empty() {
+                        app.status = format!(
+                            "✓ {} new team{} from registrations: {}",
+                            report.added.len(),
+                            if report.added.len() == 1 { "" } else { "s" },
+                            report.added.join(", ")
+                        );
+                    } else if report.updated > 0 {
+                        app.status = format!("✓ registrations synced: {} team(s) updated", report.updated);
+                    } else if was_ok == Some(false) {
+                        app.status = "✓ database connection back".into();
+                    }
+                }
+                Err(error) => {
+                    // Report once, not every poll.
+                    if was_ok != Some(false) {
+                        app.status = format!("✗ database sync failed: {error}");
+                    }
+                    app.db = Some(DbStatus { ok: false, at: Instant::now() });
+                }
+            }
+        }
+        BgEvent::Refreshed(result) => {
+            app.busy = None;
+            app.status = match result {
+                Ok(message) => message,
+                Err(error) => format!("✗ refresh failed: {error}"),
+            };
+        }
+        BgEvent::Repo { team_id, url, result } => {
+            app.busy = None;
+            let saved = result.and_then(|summary| {
+                let paths = app.event.as_ref().ok_or("no event selected")?;
+                let mut config = read_config(&paths.config)?;
+                let team = team_by_id_mut(&mut config, team_id)?;
+                team.repo = url.clone();
+                let name = team.name.clone();
+                write_config(&paths.config, &config)?;
+                Ok(format!("✓ #{team_id:02} {name}: repo connected · {summary} · tracking commits"))
+            });
+            app.status = match saved {
+                Ok(message) => message,
+                Err(error) => format!("✗ #{team_id:02} repo not added: {error}"),
+            };
+        }
+    }
+}
+
+/// Accepts `github.com/owner/repo`, full https URLs, with or without `.git` or a trailing slash.
+fn normalize_repo_url(input: &str) -> AppResult<String> {
+    let mut url = input.trim().trim_end_matches('/').to_string();
+    if url.starts_with("git@") || url.starts_with("ssh://") {
+        return Err("use the https:// URL so it works without SSH keys".into());
+    }
+    if !url.contains("://") {
+        url = format!("https://{url}");
+    }
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err("URL must start with https://".into());
+    }
+    let after_host: Vec<&str> = url.splitn(4, '/').nth(3).unwrap_or("").split('/').collect();
+    if url.contains("github.com/") && (after_host.len() != 2 || after_host.iter().any(|part| part.is_empty())) {
+        return Err("expected https://github.com/<owner>/<repo>".into());
+    }
+    if url.chars().any(char::is_whitespace) {
+        return Err("URL must not contain spaces".into());
+    }
+    Ok(url.trim_end_matches(".git").to_string())
+}
+
+/// Checks the remote answers without credentials (so it is public) and has commits.
+/// Returns a short summary such as `public · main · 3 branches`.
+fn check_repo(url: &str) -> AppResult<String> {
+    // Only HEAD and branches: big repos advertise thousands of pull-request refs.
+    // `output()` drains both pipes; coreutils `timeout` bounds a hanging remote.
+    let output = Command::new("timeout")
+        .args(["20", "git", "-c", "credential.helper=", "ls-remote", "--symref", url, "HEAD", "refs/heads/*"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "true")
+        .env("SSH_ASKPASS", "true")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if output.status.code() == Some(124) {
+        return Err("no answer after 20 s (check the URL and the network)".into());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
+    if !output.status.success() {
+        return Err(if stderr.contains("username") || stderr.contains("authentication") || stderr.contains("not found") {
+            "repository is private or does not exist; ask the team to make it public".into()
+        } else if stderr.contains("could not resolve host") {
+            "host not found; check the URL and the network".into()
+        } else {
+            stderr.lines().last().unwrap_or("git ls-remote failed").trim().to_string()
+        });
+    }
+    let listing = String::from_utf8_lossy(&output.stdout);
+    let branches = listing.lines().filter(|line| line.contains("\trefs/heads/")).count();
+    if branches == 0 {
+        return Err("repository is empty; the team must push at least one commit".into());
+    }
+    let default = listing
+        .lines()
+        .find_map(|line| line.strip_prefix("ref: refs/heads/")?.split('\t').next().map(str::to_string))
+        .unwrap_or_else(|| "?".into());
+    Ok(format!(
+        "public · default branch {default} · {branches} branch{}",
+        if branches == 1 { "" } else { "es" }
+    ))
+}
+
+/// Validates the URL, then checks and clones it on a background thread.
+fn start_repo_check(app: &mut AppState, team_id: u8, input: &str) -> AppResult<()> {
+    let url = normalize_repo_url(input)?;
+    let paths = app.event.clone().ok_or("no event selected")?;
+    let config = read_config(&paths.config)?;
+    if let Some(other) = config
+        .teams
+        .iter()
+        .find(|team| team.id != team_id && team.repo.trim_end_matches(".git").eq_ignore_ascii_case(&url))
+    {
+        return Err(format!("✗ already used by team #{:02} {}", other.id, other.name));
+    }
+    let mut team = team_by_id(&config, team_id)?.clone();
+    app.busy = Some(format!("Checking {url} for #{team_id:02} {}", team.name));
+    let sender = app.bg_tx.clone();
+    thread::spawn(move || {
+        let result = check_repo(&url).and_then(|summary| {
+            let dir = paths.repo_dir(&team);
+            // Point an existing clone at the new remote before syncing it.
+            if dir.join(".git").exists() && team.repo != url {
+                chmod_tree(&dir, true)?;
+                run_git_at(&dir, &["remote", "set-url", "origin", &url])?;
+            }
+            team.repo = url.clone();
+            sync_team(&paths, &team)?;
+            let commits = stats(&paths, &team).commits;
+            Ok(format!("{summary} · {commits} commit{}", if commits == 1 { "" } else { "s" }))
+        });
+        let _ = sender.send(BgEvent::Repo { team_id, url, result });
+    });
+    Ok(())
+}
+
 fn run_tui(root: &Path, initial_event: Option<&str>) -> AppResult<()> {
     let theme_path = theme_config_path();
     let mut startup_status = "Dashboard".to_string();
@@ -3094,6 +3571,21 @@ fn run_tui(root: &Path, initial_event: Option<&str>) -> AppResult<()> {
             }
         }
     };
+    let (bg_tx, bg_rx) = mpsc::channel::<BgEvent>();
+    let db_wake = dbsync::load_db_config(root).map(|db| {
+        let (wake_tx, wake_rx) = mpsc::channel::<()>();
+        let sender = bg_tx.clone();
+        thread::spawn(move || loop {
+            if sender.send(BgEvent::Db(dbsync::fetch_teams(&db))).is_err() {
+                break;
+            }
+            match wake_rx.recv_timeout(DB_POLL) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        });
+        wake_tx
+    });
     let mut app = AppState {
         screen: UiScreen::Dashboard,
         event: None,
@@ -3115,6 +3607,13 @@ fn run_tui(root: &Path, initial_event: Option<&str>) -> AppResult<()> {
         score_day: 0,
         score_col: judging::PRESENCE,
         settings_index: 0,
+        filter: String::new(),
+        filter_typing: false,
+        bg_tx: bg_tx.clone(),
+        busy: None,
+        db: None,
+        db_wake,
+        last_backup: Instant::now(),
     };
     if let Some(slug) = initial_event {
         open_event(&mut app, root, slug)?;
@@ -3126,6 +3625,7 @@ fn run_tui(root: &Path, initial_event: Option<&str>) -> AppResult<()> {
     if startup_status != "Dashboard" {
         app.status = startup_status;
     }
+    auto_backup(&mut app);
     let (theme_sender, theme_receiver) = mpsc::channel();
     let callback_sender = theme_sender;
     let theme_name = theme_path.file_name().map(|name| name.to_os_string());
@@ -3182,6 +3682,13 @@ fn run_tui(root: &Path, initial_event: Option<&str>) -> AppResult<()> {
                     redraw = true;
                 }
             }
+        }
+        for event in bg_rx.try_iter() {
+            apply_bg_event(&mut app, event);
+            redraw = true;
+        }
+        if app.last_backup.elapsed() >= BACKUP_EVERY {
+            auto_backup(&mut app);
         }
         if redraw || last_draw.elapsed() >= Duration::from_millis(150) {
             terminal
@@ -3260,6 +3767,13 @@ fn main_result() -> AppResult<()> {
                     Ok(())
                 }
                 Commands::Score(args) => cli_score(&paths, args),
+                Commands::Backup => {
+                    match backup_event(&paths)? {
+                        Some(folder) => println!("backup saved: {}", folder.display()),
+                        None => println!("no changes since the last backup"),
+                    }
+                    Ok(())
+                }
                 Commands::Init | Commands::Event { .. } | Commands::Queue => unreachable!(),
             }
         }

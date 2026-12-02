@@ -38,7 +38,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 };
                 let state_label = format!("{pulse_sym} {team_state}");
 
-                Row::new(vec![
+                (team_key(&paths, &team), vec![
                     Cell::from(format!("{:02}", team.id)),
                     Cell::from(team.name),
                     Cell::from(team.seat.unwrap_or_else(|| "-".into())),
@@ -63,7 +63,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         app,
         area,
         rows,
-        ["#", "Team", "Seat", "Leader Phone", "Members", "Repo", "Presentation", "State", "Commits"],
+        ["ID", "Team", "Seat", "Leader Phone", "Members", "Repo", "Presentation", "State", "Commits"],
         Some(app.selected),
         "Teams · Enter details · P presentation · r export report",
     );

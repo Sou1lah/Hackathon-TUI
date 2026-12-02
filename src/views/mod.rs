@@ -84,7 +84,16 @@ pub fn draw_ui(frame: &mut Frame<'_>, app: &AppState, root: &Path) {
     }
     draw_footer(frame, app, area);
     if let Some((kind, value)) = &app.prompt {
+        let repo_title;
         let title = match kind {
+            PromptKind::RepoUrl(id) => {
+                let name = active_config(app)
+                    .and_then(|(_, config)| config.teams.into_iter().find(|team| team.id == *id))
+                    .map(|team| team.name)
+                    .unwrap_or_default();
+                repo_title = format!("Repository for #{id:02} {name} · https://github.com/<owner>/<repo> · Enter test · Esc cancel");
+                repo_title.as_str()
+            }
             PromptKind::Goal => "New goal",
             PromptKind::Note => "Mentor note",
             PromptKind::EventName => "New event name",
@@ -114,7 +123,7 @@ pub fn draw_ui(frame: &mut Frame<'_>, app: &AppState, root: &Path) {
 }
 
 fn draw_help(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
-    let popup = centered_rect(58, 15, area);
+    let popup = centered_rect(58, 20, area);
     frame.render_widget(Clear, popup);
     let lines = [
         "1-7 / Tab / h l   switch tabs",
@@ -124,6 +133,9 @@ fn draw_help(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         "a b               accent / border (Settings)",
         "e                 choose event / type all points (in Scores)",
         "c  + -            Scores: pick field, add / remove a point",
+        "/                 filter table (Esc clears)",
+        "a                 Projects/Teams: add repo URL + test it",
+        "F5 / Ctrl+R       refresh registrations + repos (new commits)",
         "Space             Deadlines: toggle checklist item",
         "R                 save .txt report to <event>/reports/",
         "P                 launch presentation (pptx/pdf)",
@@ -168,8 +180,18 @@ fn top_bar(app: &AppState, width: usize) -> Line<'static> {
     let left_text = format!("  {event}  {live_indicator}");
     let clock = Local::now().format("%H:%M:%S").to_string();
     let theme_label = format!("Theme: {}", app.theme.name);
-    let padding =
-        width.saturating_sub(16 + left_text.len() + theme_label.len() + 2 + 2 + clock.len());
+    let db_chip = app.db.as_ref().map(|db| {
+        let age = db.at.elapsed().as_secs();
+        if db.ok {
+            (format!(" ● DB live · {age}s "), app.theme.ok)
+        } else {
+            (" ● DB offline ".to_string(), app.theme.err)
+        }
+    });
+    let db_width = db_chip.as_ref().map_or(0, |(label, _)| label.chars().count() + 2);
+    let padding = width.saturating_sub(
+        16 + left_text.chars().count() + theme_label.len() + 2 + 2 + clock.len() + db_width,
+    );
     Line::from(vec![
         Span::styled(
             " BITHACK 2026 ",
@@ -180,6 +202,13 @@ fn top_bar(app: &AppState, width: usize) -> Line<'static> {
         ),
         Span::styled(left_text, Style::default().fg(app.theme.fg)),
         Span::raw(" ".repeat(padding)),
+        Span::styled(
+            db_chip.as_ref().map_or(String::new(), |(label, _)| label.clone()),
+            Style::default()
+                .fg(db_chip.as_ref().map_or(app.theme.fg, |(_, color)| *color))
+                .bg(app.theme.bg2),
+        ),
+        Span::raw(if db_chip.is_some() { "  " } else { "" }),
         chip(&theme_label, &app.theme),
         Span::raw("  "),
         Span::styled(clock, Style::default().fg(app.theme.dim).add_modifier(Modifier::BOLD)),
@@ -225,17 +254,27 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
     if area.height == 0 {
         return;
     }
-    let status_lowercase = app.status.to_lowercase();
-    let status_is_error = ["cannot ", "invalid ", "failed", "error", "must be "]
-        .iter()
-        .any(|marker| status_lowercase.contains(marker));
+    let status_text = match &app.busy {
+        Some(job) => format!("{} {job}", ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][current_anim_frame(90, 10)]),
+        None => app.status.clone(),
+    };
+    let status_lowercase = status_text.to_lowercase();
+    let status_is_error = status_text.starts_with('✗')
+        || ["cannot ", "invalid ", "failed", "error", "must be "]
+            .iter()
+            .any(|marker| status_lowercase.contains(marker));
+    let status_color = if status_is_error {
+        app.theme.err
+    } else if status_text.starts_with('✓') {
+        app.theme.ok
+    } else if app.busy.is_some() {
+        app.theme.accent
+    } else {
+        app.theme.warn
+    };
     let mut spans = vec![Span::styled(
-        clip_words(&app.status, area.width.saturating_sub(1) as usize),
-        Style::default().fg(if status_is_error {
-            app.theme.err
-        } else {
-            app.theme.warn
-        }),
+        format!("{}  ", clip_words(&status_text, area.width.saturating_sub(3) as usize)),
+        Style::default().fg(status_color),
     )];
     let hints: &[(&str, &str)] = if app.team_popup {
         &[
@@ -253,6 +292,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
     } else {
         match app.screen {
         UiScreen::Dashboard => &[
+            ("F5", "refresh"),
             ("e", "switch event"),
             ("Enter", "event details"),
             ("c", "create event"),
@@ -291,6 +331,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         ],
         UiScreen::Queue => &[("Enter", "open"), ("Esc", "back"), ("q", "quit")],
         UiScreen::Scores => &[
+            ("/", "filter"),
             ("d", "switch day"),
             ("c", "field"),
             ("+/-", "points"),
@@ -303,6 +344,8 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
             ("q", "quit"),
         ],
         UiScreen::Teams => &[
+            ("/", "filter"),
+            ("a", "add repo"),
             ("Enter", "team details"),
             ("P", "launch PPTX"),
             ("f", "fetch"),
@@ -322,7 +365,16 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
             ("?", "help"),
             ("q", "quit"),
         ],
+            UiScreen::Projects => &[
+                ("/", "filter"),
+                ("a", "add repo"),
+                ("j/k", "move"),
+                ("Enter", "team details"),
+                ("?", "help"),
+                ("q", "quit"),
+            ],
             _ => &[
+                ("/", "filter"),
                 ("j/k", "move"),
                 ("↑/↓", "move"),
                 ("Enter", "team details"),
@@ -1200,29 +1252,77 @@ fn draw_event(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
     );
 }
 
+/// One table row: the text the `/` filter searches, and its cells.
+type KeyedRow = (String, Vec<Cell<'static>>);
+
 fn draw_table<const N: usize>(
     frame: &mut Frame<'_>,
     app: &AppState,
     area: Rect,
-    rows: Vec<Row<'static>>,
+    rows: Vec<KeyedRow>,
     headers: [&str; N],
     selected: Option<usize>,
     title: &str,
 ) {
-    let widths = vec![Constraint::Ratio(1, N as u32); N];
-    let header = Row::new(headers.into_iter().map(Cell::from)).style(
+    let filter = if filterable(app.screen) { app.filter.as_str() } else { "" };
+    let total = rows.len();
+    let dim = Style::default().fg(app.theme.dim);
+    let rows: Vec<Row<'static>> = rows
+        .into_iter()
+        .filter(|(key, _)| matches_filter(filter, key))
+        .enumerate()
+        .map(|(index, (_, cells))| {
+            Row::new(std::iter::once(Cell::from(format!("{:>3}", index + 1)).style(dim)).chain(cells))
+        })
+        .collect();
+    let shown = rows.len();
+
+    let mut widths = vec![Constraint::Length(4)];
+    widths.extend(vec![Constraint::Ratio(1, N as u32); N]);
+    let header = Row::new(std::iter::once("  #").chain(headers).map(Cell::from)).style(
         Style::default()
             .fg(app.theme.dim)
             .add_modifier(Modifier::BOLD),
     );
+
+    // Top-right corner: live filter input and the row count.
+    let mut corner = Vec::new();
+    if app.filter_typing && filterable(app.screen) {
+        corner.push(Span::styled(
+            format!(" / {}▏", app.filter),
+            Style::default().fg(app.theme.bg).bg(app.theme.accent).add_modifier(Modifier::BOLD),
+        ));
+    } else if !filter.is_empty() {
+        corner.push(Span::styled(format!(" filter: {} ", filter), Style::default().fg(app.theme.warn)));
+    } else if filterable(app.screen) {
+        corner.push(Span::styled(" / filter ", dim));
+    }
+    let count = if filter.is_empty() {
+        format!(" {total} total ")
+    } else {
+        format!(" {shown} of {total} ")
+    };
+    corner.push(Span::styled(count, Style::default().fg(app.theme.accent).add_modifier(Modifier::BOLD)));
+    let block = panel(&app.theme, title).title_top(Line::from(corner).right_aligned());
+
+    if shown == 0 && !filter.is_empty() {
+        frame.render_widget(
+            Paragraph::new(format!("\n  No rows match \"{filter}\".  Backspace to edit, Esc to clear."))
+                .style(dim.bg(app.theme.bg))
+                .block(block),
+            area,
+        );
+        return;
+    }
+
     let mut state = TableState::default();
-    state.select(clamp_table_selection(selected, rows.len()));
+    state.select(clamp_table_selection(selected, shown));
     let table = Table::new(rows, widths)
         .style(Style::default().fg(app.theme.fg).bg(app.theme.bg))
         .header(header)
         .row_highlight_style(Style::default().bg(app.theme.sel).fg(app.theme.fg))
-        .highlight_symbol(Span::styled("▌ ", Style::default().fg(app.theme.accent)))
-        .block(panel(&app.theme, title));
+        .highlight_symbol(Span::styled("▌", Style::default().fg(app.theme.accent)))
+        .block(block);
     frame.render_stateful_widget(table, area, &mut state);
 }
 
@@ -1404,7 +1504,7 @@ fn draw_queue(frame: &mut Frame<'_>, app: &AppState, root: &Path, area: Rect) {
     let rows = current_event_queue(app, root)
         .into_iter()
         .map(|row| {
-            Row::new(vec![
+            (String::new(), vec![
                 Cell::from(format!("#{:02}", row.id)),
                 Cell::from(row.team),
                 Cell::from(row.state),
@@ -1622,7 +1722,7 @@ fn draw_team(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
     let log = if reference.is_empty() {
         Err("no local repository history".to_string())
     } else {
-        git(paths, &team, &["log", &reference, "-n", &max_commits, "--format=%an\x1f%s"])
+        git_cached(paths, &team, &["log", &reference, "-n", &max_commits, "--format=%an\x1f%s"])
     };
     let commit_lines: Vec<Line> = match log {
         Ok(log) if !log.trim().is_empty() => log

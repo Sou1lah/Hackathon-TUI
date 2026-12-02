@@ -14,7 +14,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 };
                 let state_label = format!("{pulse_sym} {team_state}");
 
-                Row::new(vec![
+                (team_key(&paths, &team), vec![
                     Cell::from(config.event.clone()),
                     Cell::from(team.name.clone()),
                     Cell::from(if team.repo.is_empty() {

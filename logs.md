@@ -5,6 +5,55 @@ Add a new section at the top for every session. Dates are YYYY-MM-DD.
 
 ---
 
+## Session 2026-12-02 (speed, table filter, live registrations, add repo)
+
+### Changes
+
+- Speed: read-only git queries (`log`, `symbolic-ref`, `rev-parse`) are cached 5 s in
+  `git_cached`; any other git command clears the cache. Idle CPU went from ~18% to ~1.5%.
+- Tables: `draw_table` takes `(search key, cells)` rows, adds a row-number column, and shows
+  `N total` / `N of M` plus the filter in the top-right corner. `/` filters Members, Teams, Scores,
+  Deadlines and Projects; selection helpers (`selected_team_id`, `table_item_count`, Deadlines
+  toggle) apply the same filter via `team_key`, `member_key`, `checklist_key`.
+- Live registrations: `src/dbsync.rs` fetches accepted teams from Supabase with curl in a
+  background thread every 20 s; `apply_bg_event` merges into `teams.json` on the UI thread. Opt-in
+  per event with `"db_sync": true` (set on `events/bithack-2`). Team gets an optional `db_id`.
+- Add repo: `a` on Projects/Teams opens `PromptKind::RepoUrl`; `start_repo_check` validates, then a
+  thread runs `check_repo` (`timeout 20 git ls-remote` on HEAD and branches, no credentials) and
+  `sync_team`, and sends `BgEvent::Repo` back.
+
+### Files
+
+`hackmgr.rs`, `src/dbsync.rs` (new), `src/views/{mod,teams,members,projects,scores,deadlines,events}.rs`,
+`README.md`, `docs/screenshots/*`, `events/bithack-2/teams.json` (backup: `teams.json.bak-2026-12-02`).
+
+### Checked
+
+- `cargo build --release`, `cargo test`: 16 passed (3 new merge tests).
+- In tmux: filter + Enter opens the right team; DB sync grew bithack-2 from 16 to 22 teams; `a` with
+  a bad URL, a missing repo and a public repo (test repo removed afterwards).
+
+### Later the same day: backups, read-only DB, refresh
+
+- `src/backup.rs` (new): `snapshot` copies the event files into `backups/<time>-NNN/` when they
+  changed, keeps the newest 60. Run at TUI start, every 10 min, before each DB merge write, and by
+  `hackmgr backup`. Registrations reply mirrored to `backups/registrations-latest.json`.
+- `src/dbsync.rs`: the only request is `request_args` (explicit `GET`, https only, no body); test
+  `database_request_is_read_only`. The publishable key cannot read `teams`, so the secret key stays.
+- `F5` / `Ctrl+R`: `start_refresh` wakes the DB thread and runs `sync_team` for every team with a
+  repo in a thread, then reports new commits. `backups/` added to `.gitignore`.
+- Bug caught by the test: snapshot names `-2`, `-10` sorted wrong and pruning deleted new ones.
+  Names are now always `<time>-NNN`.
+- `cargo test`: 18 passed. Live: CLI backup, mirror, F5 found a real new commit.
+
+### Do not
+
+- Do not read a child process's piped stdout only after it exits: `ls-remote` on big repos fills
+  the pipe and hangs. Use `output()`.
+- Do not `pkill -f` with a pattern that also matches your own shell command.
+
+---
+
 ## Session 2026-11-28 (scoring, checklist, reports, team dashboard, audit)
 
 ### State found at start
