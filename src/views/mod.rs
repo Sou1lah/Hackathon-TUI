@@ -86,12 +86,29 @@ pub fn draw_ui(frame: &mut Frame<'_>, app: &AppState, root: &Path) {
     if let Some((kind, value)) = &app.prompt {
         let repo_title;
         let title = match kind {
-            PromptKind::RepoUrl(id) => {
-                let name = active_config(app)
+            PromptKind::RepoUrl(id) | PromptKind::RepoDelete(id) => {
+                let team = active_config(app)
                     .and_then(|(_, config)| config.teams.into_iter().find(|team| team.id == *id))
-                    .map(|team| team.name)
                     .unwrap_or_default();
-                repo_title = format!("Repository for #{id:02} {name} · https://github.com/<owner>/<repo> · Enter test · Esc cancel");
+                repo_title = match kind {
+                    PromptKind::RepoDelete(_) => format!(
+                        "Delete repo link and local copy of #{id:02} {}? (GitHub is not touched) · type y + Enter · Esc cancel",
+                        team.name
+                    ),
+                    _ if team.locked_at.is_some() => format!(
+                        "#{id:02} {} · LOCKED since {} · Ctrl+L unlock · Ctrl+D delete · Esc cancel",
+                        team.name,
+                        team.locked_at.as_deref().unwrap_or("")
+                    ),
+                    _ if team.repo.is_empty() => format!(
+                        "Repository for #{id:02} {} · https://github.com/<owner>/<repo> · Enter test · Esc cancel",
+                        team.name
+                    ),
+                    _ => format!(
+                        "Repository for #{id:02} {} · Enter test · Ctrl+L lock · Ctrl+D delete · Esc cancel",
+                        team.name
+                    ),
+                };
                 repo_title.as_str()
             }
             PromptKind::Goal => "New goal",
@@ -123,7 +140,7 @@ pub fn draw_ui(frame: &mut Frame<'_>, app: &AppState, root: &Path) {
 }
 
 fn draw_help(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
-    let popup = centered_rect(58, 20, area);
+    let popup = centered_rect(58, 21, area);
     frame.render_widget(Clear, popup);
     let lines = [
         "1-7 / Tab / h l   switch tabs",
@@ -135,6 +152,7 @@ fn draw_help(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         "c  + -            Scores: pick field, add / remove a point",
         "/                 filter table (Esc clears)",
         "a                 Projects/Teams: add repo URL + test it",
+        "o                 open the team's repo in the browser",
         "r / F5 / Ctrl+R   refresh registrations + repos (new commits)",
         "Space             Deadlines: toggle checklist item",
         "R                 save .txt report to <event>/reports/",
@@ -279,6 +297,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
     let hints: &[(&str, &str)] = if app.team_popup {
         &[
             ("r", "refresh"),
+            ("o", "open repo"),
             ("↑/↓", "goals"),
             ("Space", "toggle"),
             ("g", "goal"),
@@ -347,6 +366,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         UiScreen::Teams => &[
             ("/", "filter"),
             ("a", "add repo"),
+            ("o", "open repo"),
             ("Enter", "team details"),
             ("P", "launch PPTX"),
             ("f", "fetch"),
@@ -369,6 +389,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
             UiScreen::Projects => &[
                 ("/", "filter"),
                 ("a", "add repo"),
+                ("o", "open repo"),
                 ("j/k", "move"),
                 ("Enter", "team details"),
                 ("?", "help"),
@@ -1650,6 +1671,10 @@ fn draw_team(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         Paragraph::new(vec![
             Line::from(vec![
                 Span::styled(format!("● {state_str}"), bold(state_color(theme, state_str))),
+                Span::styled(
+                    team.locked_at.as_ref().map_or(String::new(), |at| format!("   LOCKED {at}")),
+                    bold(theme.warn),
+                ),
                 Span::styled("      Seat ", dim),
                 Span::styled(team.seat.clone().unwrap_or_else(|| "-".into()), bold(theme.accent)),
             ]),
@@ -1820,7 +1845,7 @@ fn draw_team(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
     frame.render_widget(Paragraph::new(notes).block(section(theme, "MENTOR NOTES")), rows[5]);
 
     // Keys
-    let keys = [("r", "Refresh"), ("g", "Goal"), ("Space", "Toggle"), ("s", "Score"), ("p", "Pitch"), ("n", "Note"), ("f", "Fetch"), ("u", "Pull"), ("m", "Flag"), ("Esc", "Back")];
+    let keys = [("r", "Refresh"), ("o", "Open repo"), ("g", "Goal"), ("Space", "Toggle"), ("s", "Score"), ("p", "Pitch"), ("n", "Note"), ("f", "Fetch"), ("u", "Pull"), ("m", "Flag"), ("Esc", "Back")];
     let key_spans: Vec<Span> = keys
         .iter()
         .flat_map(|(k, label)| [Span::styled(format!("[{k}] "), bold(theme.accent)), Span::raw(format!("{label}  "))])

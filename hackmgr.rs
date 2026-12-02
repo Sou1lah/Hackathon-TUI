@@ -74,6 +74,9 @@ struct Team {
     /// Registration database id, set once the team is linked to a database row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     db_id: Option<String>,
+    /// When set, the repo is frozen: no fetch or sync, so its commits stay as they were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    locked_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,6 +233,8 @@ enum PromptKind {
     OptionValue,
     /// Repository URL for the given team id.
     RepoUrl(u8),
+    /// "y" confirms deleting the team's repo link and local copy.
+    RepoDelete(u8),
 }
 
 /// Results from background threads, applied on the UI thread.
@@ -947,10 +952,24 @@ fn harden(paths: &EventPaths, team: &Team) -> AppResult<()> {
     Ok(())
 }
 
+/// Fails when the team's repo is locked. Reads `teams.json` again so long-running processes
+/// (the tmux wall) notice a lock set after they started.
+fn ensure_unlocked(paths: &EventPaths, team: &Team) -> AppResult<()> {
+    let locked_at = read_config(&paths.config)
+        .ok()
+        .and_then(|config| config.teams.into_iter().find(|t| t.id == team.id))
+        .and_then(|t| t.locked_at);
+    match locked_at {
+        Some(at) => Err(format!("repo locked since {at} (commits frozen)")),
+        None => Ok(()),
+    }
+}
+
 fn sync_team(paths: &EventPaths, team: &Team) -> AppResult<()> {
     if team.repo.trim().is_empty() {
         return Err("no repository configured".into());
     }
+    ensure_unlocked(paths, team)?;
     fs::create_dir_all(&paths.repos)
         .map_err(|e| format!("cannot create {}: {e}", paths.repos.display()))?;
     let _lock = LockGuard::acquire(paths.repos.join(format!(".lock{}", team.id)))?;
@@ -996,6 +1015,7 @@ fn sync_team(paths: &EventPaths, team: &Team) -> AppResult<()> {
 }
 
 fn fetch_only(paths: &EventPaths, team: &Team) -> AppResult<()> {
+    ensure_unlocked(paths, team)?;
     if !paths.repo_dir(team).exists() {
         return sync_team(paths, team);
     }
@@ -2433,6 +2453,13 @@ fn apply_prompt(app: &mut AppState, root: &Path) -> AppResult<()> {
         return Ok(());
     }
     match kind {
+        PromptKind::RepoDelete(team_id) => {
+            app.status = if text.trim().eq_ignore_ascii_case("y") {
+                delete_team_repo(app, team_id)?
+            } else {
+                "Delete cancelled".into()
+            };
+        }
         PromptKind::RepoUrl(team_id) => {
             // Keep the prompt open on a bad URL so it can be fixed in place.
             if let Err(error) = start_repo_check(app, team_id, &text) {
@@ -2668,6 +2695,24 @@ fn start_score_prompt(app: &mut AppState, id: u8) -> AppResult<()> {
 }
 
 fn handle_key(app: &mut AppState, root: &Path, key: KeyEvent) -> AppResult<()> {
+    if let Some((PromptKind::RepoUrl(team_id), text)) = &app.prompt {
+        let (team_id, ctrl) = (*team_id, key.modifiers.contains(KeyModifiers::CONTROL));
+        match key.code {
+            KeyCode::Char('l') if ctrl => {
+                app.prompt = None;
+                app.status = toggle_repo_lock(app, team_id)?;
+                return Ok(());
+            }
+            KeyCode::Char('d') if ctrl => {
+                if text.trim().is_empty() {
+                    return Err(format!("✗ #{team_id:02} has no repo to delete"));
+                }
+                app.prompt = Some((PromptKind::RepoDelete(team_id), String::new()));
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
     if let Some((kind, mut text)) = app.prompt.take() {
         match key.code {
             KeyCode::Esc => return Ok(()),
@@ -2740,6 +2785,10 @@ fn handle_key(app: &mut AppState, root: &Path, key: KeyEvent) -> AppResult<()> {
             KeyCode::Char('r') => {
                 let id = app.team_id.ok_or("no team selected")?;
                 start_refresh(app, Some(id))?;
+            }
+            KeyCode::Char('o') => {
+                let id = app.team_id.ok_or("no team selected")?;
+                app.status = open_repo(app, id)?;
             }
             KeyCode::Char('p' | 'P') => {
                 let id = app.team_id.ok_or("no team selected")?;
@@ -3099,6 +3148,13 @@ fn handle_key(app: &mut AppState, root: &Path, key: KeyEvent) -> AppResult<()> {
                 judging.day_max(day_idx)
             );
         }
+        (
+            UiScreen::Teams | UiScreen::Projects | UiScreen::Members | UiScreen::Scores | UiScreen::Team,
+            KeyCode::Char('o'),
+        ) => {
+            let id = selected_team_id(app, root)?;
+            app.status = open_repo(app, id)?;
+        }
         (UiScreen::Projects | UiScreen::Teams, KeyCode::Char('a')) => {
             if app.busy.is_some() {
                 return Err("wait for the current repository check to finish".into());
@@ -3342,6 +3398,74 @@ fn auto_backup(app: &mut AppState) {
 }
 
 /// Re-polls the database and syncs every team repo in the background, then reports new commits.
+/// Locks (freezes commits) or unlocks a team's repo. Returns the status message.
+fn toggle_repo_lock(app: &AppState, team_id: u8) -> AppResult<String> {
+    let paths = app.event.as_ref().ok_or("no event selected")?;
+    let mut config = read_config(&paths.config)?;
+    let team = team_by_id_mut(&mut config, team_id)?;
+    if team.repo.trim().is_empty() {
+        return Err(format!("✗ #{team_id:02} {} has no repo to lock", team.name));
+    }
+    let message = if team.locked_at.take().is_some() {
+        format!("✓ #{team_id:02} {} unlocked · commits update again (r to refresh now)", team.name)
+    } else {
+        let now = Local::now().format("%Y-%m-%d %H:%M").to_string();
+        team.locked_at = Some(now.clone());
+        let frozen = stats(paths, team).commits;
+        format!("✓ #{team_id:02} {} locked at {now} · commits frozen at {frozen}", team.name)
+    };
+    write_config(&paths.config, &config)?;
+    Ok(message)
+}
+
+/// Clears a team's repo link and removes hackmgr's local read-only copy.
+/// The team's remote repository is never touched.
+fn delete_team_repo(app: &AppState, team_id: u8) -> AppResult<String> {
+    let paths = app.event.as_ref().ok_or("no event selected")?;
+    let mut config = read_config(&paths.config)?;
+    let team = team_by_id_mut(&mut config, team_id)?;
+    if team.repo.trim().is_empty() {
+        return Err(format!("✗ #{team_id:02} {} has no repo", team.name));
+    }
+    let dir = paths.repo_dir(team);
+    if dir.exists() {
+        // Wait for any running sync of this team, then make the tree writable again to remove it.
+        let _lock = LockGuard::acquire(paths.repos.join(format!(".lock{}", team.id)))?;
+        chmod_tree(&dir, true)?;
+        fs::remove_dir_all(&dir).map_err(|e| format!("cannot remove {}: {e}", dir.display()))?;
+    }
+    let old = std::mem::take(&mut team.repo);
+    team.locked_at = None;
+    let name = team.name.clone();
+    write_config(&paths.config, &config)?;
+    clear_git_cache();
+    Ok(format!("✓ #{team_id:02} {name}: repo removed ({old}) · local copy deleted"))
+}
+
+/// Opens a team's repository page in the default browser.
+fn open_repo(app: &AppState, team_id: u8) -> AppResult<String> {
+    let paths = app.event.as_ref().ok_or("no event selected")?;
+    let config = read_config(&paths.config)?;
+    let team = team_by_id(&config, team_id)?;
+    let url = team.repo.trim().trim_end_matches(".git");
+    if url.is_empty() {
+        return Err(format!("✗ #{team_id:02} {} has no repo yet · press a to add one", team.name));
+    }
+    // Only web URLs: never hand a local path or other scheme from teams.json to the opener.
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err(format!("✗ #{team_id:02} repo is not a web URL: {url}"));
+    }
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    Command::new(opener)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("✗ cannot run {opener}: {e}"))?;
+    Ok(format!("✓ opened {url} in the browser"))
+}
+
 /// Refreshes every team, or only `only` (the team dashboard's `r`).
 fn start_refresh(app: &mut AppState, only: Option<u8>) -> AppResult<()> {
     if let Some(job) = &app.busy {
@@ -3355,10 +3479,16 @@ fn start_refresh(app: &mut AppState, only: Option<u8>) -> AppResult<()> {
             return Err(format!("✗ #{id:02} {} has no repo yet · press a on Projects to add one", team.name));
         }
     }
+    if let Some(team) = only.and_then(|id| config.teams.iter().find(|t| t.id == id)) {
+        if let Some(at) = &team.locked_at {
+            return Err(format!("#{:02} {} is locked since {at} · commits frozen (a, then Ctrl+L to unlock)", team.id, team.name));
+        }
+    }
+    let locked = config.teams.iter().filter(|t| t.locked_at.is_some() && !t.repo.trim().is_empty()).count();
     let teams: Vec<Team> = config
         .teams
         .into_iter()
-        .filter(|team| !team.repo.trim().is_empty() && only.is_none_or(|id| team.id == id))
+        .filter(|team| !team.repo.trim().is_empty() && team.locked_at.is_none() && only.is_none_or(|id| team.id == id))
         .collect();
     if let Some(wake) = &app.db_wake {
         let _ = wake.send(());
@@ -3423,6 +3553,9 @@ fn start_refresh(app: &mut AppState, only: Option<u8>) -> AppResult<()> {
         );
         if !gained.is_empty() {
             message.push_str(&format!(" ({})", gained.join(", ")));
+        }
+        if locked > 0 {
+            message.push_str(&format!(" · {locked} locked skipped"));
         }
         if !failed.is_empty() {
             message = format!("{message} · ✗ failed: {}", failed.join(" "));
@@ -3582,6 +3715,9 @@ fn start_repo_check(app: &mut AppState, team_id: u8, input: &str) -> AppResult<(
         return Err(format!("✗ already used by team #{:02} {}", other.id, other.name));
     }
     let mut team = team_by_id(&config, team_id)?.clone();
+    if team.locked_at.is_some() {
+        return Err("✗ repo is locked · Ctrl+L to unlock before changing it".into());
+    }
     app.busy = Some(format!("Checking {url} for #{team_id:02} {}", team.name));
     let sender = app.bg_tx.clone();
     thread::spawn(move || {
@@ -3930,6 +4066,34 @@ mod lock_tests {
         let started = Instant::now();
         drop(LockGuard::acquire(dead.clone()).unwrap());
         assert!(started.elapsed() < Duration::from_secs(1));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn locked_repo_is_never_synced_or_fetched() {
+        let dir = std::env::temp_dir().join(format!("hackmgr-locked-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let team = Team {
+            id: 1,
+            name: "T".into(),
+            repo: "https://example.invalid/x/y".into(),
+            locked_at: Some("2026-12-02 10:00".into()),
+            ..Team::default()
+        };
+        let config = Config { teams: vec![team.clone()], ..Config::default() };
+        let paths = EventPaths {
+            root: dir.clone(),
+            slug: "t".into(),
+            config: dir.join("teams.json"),
+            repos: dir.join("repos"),
+            hooks: dir.join("hooks"),
+            mentor: dir.join("mentor.json"),
+        };
+        write_config(&paths.config, &config).unwrap();
+        for result in [sync_team(&paths, &team), fetch_only(&paths, &team)] {
+            assert!(result.unwrap_err().contains("locked"));
+        }
+        assert!(!paths.repo_dir(&team).exists(), "nothing was cloned");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

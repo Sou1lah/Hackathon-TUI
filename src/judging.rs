@@ -213,17 +213,6 @@ impl Judging {
         fs::write(&path, format!("{text}\n")).map_err(|e| format!("cannot write {}: {e}", path.display()))
     }
 
-    pub fn max_total(&self) -> u32 {
-        self.rubric.iter().map(|c| c.max as u32).sum()
-    }
-
-    /// Slot start "HH:MM" for the team at position `order` in the run order of `day`.
-    pub fn slot_time(&self, day: usize, order: usize) -> String {
-        let d = &self.days[day];
-        let minutes = parse_hm(&d.start).unwrap_or(14 * 60) + order as u32 * d.slot_min;
-        format!("{:02}:{:02}", (minutes / 60) % 24, minutes % 60)
-    }
-
     pub fn score(&self, team: u8, day: usize) -> Option<&DayScore> {
         self.scores.get(&team).map(|s| &s[day]).filter(|s| !s.values.is_empty())
     }
@@ -410,14 +399,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slots_follow_start_and_length() {
-        let j = Judging::default();
-        assert_eq!(j.slot_time(0, 0), "14:00");
-        assert_eq!(j.slot_time(0, 3), "15:00");
-        assert_eq!(j.slot_time(1, 2), "14:50");
-    }
-
-    #[test]
     fn weighted_score_uses_both_days() {
         let mut j = Judging::default();
         // Day 1 counts only presence + participation, even if other values are set.
@@ -451,7 +432,7 @@ mod tests {
         assert!(j.set_field(13, "../x").is_err());
         j.set_field(12, "Idea:10, Demo").unwrap();
         assert_eq!(j.field_value(12), "Idea:10, Demo:5");
-        assert_eq!(j.max_total(), 15);
+        assert_eq!(j.rubric.iter().map(|c| c.max as u32).sum::<u32>(), 15);
         j.set_field(16, "").unwrap();
         assert!(!j.auto_next);
         assert!(parse_rubric(" , ").is_err());
