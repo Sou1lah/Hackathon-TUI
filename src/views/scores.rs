@@ -93,7 +93,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
             _ => app.theme.fg,
         };
 
-        rows.push(Row::new(vec![
+        rows.push((team_key(&paths, team), vec![
             Cell::from(rank_str).style(Style::default().fg(rank_color).add_modifier(Modifier::BOLD)),
             Cell::from(format!("{:02}", team.id)),
             Cell::from(team.name.clone()),

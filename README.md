@@ -14,6 +14,20 @@ Built with [ratatui](https://ratatui.rs/).
   one-key launch of each team's pitch deck.
 - **Multiple events.** Each event has its own teams, repos, mentor notes, checklist and scores.
 - **Full CLI.** Everything the TUI does can be scripted: add teams, sync repos, score, add notes.
+- **Live registrations.** New accepted teams from the registration database (Supabase) show up
+  on their own every 20 seconds. No restart, no manual export.
+- **Read-only database access.** hackmgr only ever sends one `GET` to the registration database.
+  It never writes there; everything it changes lives in its own local files.
+- **Automatic backups.** Every event's data is snapshotted every 10 minutes (and before every
+  database merge) into `<event>/backups/`, with a local mirror of the registrations.
+- **Refresh in one key.** `F5` (or `Ctrl+R`) re-reads registrations and fetches every team repo,
+  then reports new commits per team.
+- **Add a repo in one key.** Press `a` on a team, paste its URL: hackmgr checks it is reachable,
+  public and has commits, then clones it and starts tracking.
+- **Searchable tables.** Press `/` on any table tab to filter rows as you type. Every table numbers
+  its rows and shows the total (or "3 of 11" while filtering) in its top-right corner.
+- **Light on the terminal.** Git reads are cached for a few seconds, so the 150 ms redraw loop stays
+  cheap even with many team repos.
 - **Six color themes**, accent and border controls, hot-reloading `theme.toml`.
 - **Plain files.** All data is JSON next to the binary. No database, no server.
 
@@ -26,6 +40,10 @@ Built with [ratatui](https://ratatui.rs/).
 - [Keyboard shortcuts](#keyboard-shortcuts)
 - [Command line](#command-line)
 - [Events and data files](#events-and-data-files)
+- [Live registrations (database sync)](#live-registrations-database-sync)
+- [Adding a team repository](#adding-a-team-repository)
+- [Backups](#backups)
+- [Refreshing](#refreshing)
 - [Read-only repositories](#read-only-repositories)
 - [Judging and pitch decks](#judging-and-pitch-decks)
 - [Themes](#themes)
@@ -46,8 +64,8 @@ Built with [ratatui](https://ratatui.rs/).
 | ![Projects](docs/screenshots/06-projects.png) | ![Settings](docs/screenshots/07-settings.png) |
 | **Event picker** (`e`) | **Mentor queue** (`m`) |
 | ![Event picker](docs/screenshots/09-event-picker.png) | ![Mentor queue](docs/screenshots/10-mentor-queue.png) |
-| **Help overlay** (`?`) | |
-| ![Help](docs/screenshots/11-help.png) | |
+| **Help overlay** (`?`) | **Live filter** (`/`) — type to narrow any table |
+| ![Help](docs/screenshots/11-help.png) | ![Filter](docs/screenshots/12-filter.png) |
 
 ## Requirements
 
@@ -84,7 +102,20 @@ so you can run it from any directory.
 
 ## The tabs
 
-Switch with `1`–`7`, `Tab` / `Shift+Tab`, `h` / `l` or the arrow keys. The top bar shows the event,
+Switch with `1`–`7`, `Tab` / `Shift+Tab`, `h` / `l` or the arrow keys.
+
+### Filtering tables
+
+On Members, Teams, Scores, Deadlines and Projects, press `/` and type. Rows narrow on every key,
+matching case-insensitively anywhere in the row's data:
+
+- Teams, Scores, Projects: team id (`#03`), name, project, seat, phone, repo, state (`stale`,
+  `active`, ...) and member names or GitHub handles.
+- Members: member name, GitHub handle, team id and name.
+- Deadlines: day, time, title and `done` / `open`.
+
+`Enter` keeps the filter and returns to normal keys (`Enter` again opens the highlighted row),
+`↑` / `↓` move while typing, `Backspace` edits, `Esc` clears. Switching tabs clears the filter. The top bar shows the event,
 its status (upcoming, live, closed), the theme and the clock. The footer always lists the keys for the
 current screen.
 
@@ -127,7 +158,8 @@ The event checklist from `checklist.json`, grouped by day with time, title and s
 
 ### 6 Projects
 
-Project name, team, stack, a progress bar and the repo URL.
+Event, team, repo URL, seat, state and commit count. `a` adds or replaces the selected team's
+repository (see [Adding a team repository](#adding-a-team-repository)).
 
 ### 7 Settings
 
@@ -166,7 +198,9 @@ Project name, team, stack, a progress bar and the repo URL.
 | `1`–`7`, `Tab`, `Shift+Tab`, `h`, `l`, `←` `→` | Switch tab |
 | `j`, `k`, `↑` `↓` | Move selection |
 | `g`, `G` | First / last row |
+| `/` | Filter the table (Members, Teams, Scores, Deadlines, Projects) |
 | `Enter` | Open details (team dashboard, event, queue entry) |
+| `F5`, `Ctrl+R` | Refresh now: re-read registrations and fetch every team repo, report new commits |
 | `t` | Next theme (saved) |
 | `R` | Save a text report to `<event>/reports/` |
 | `?` | Help |
@@ -179,6 +213,7 @@ Project name, team, stack, a progress bar and the repo URL.
 |---|---|
 | Dashboard | `e` event picker · `m` mentor queue · `c` create event |
 | Teams, Scores | `P` launch the selected team's pitch deck |
+| Teams, Projects | `a` add or replace the selected team's repo URL (tested before saving) |
 | Scores | `d` switch day · `c` next rubric field · `+` / `-` add or remove a point · `e` type all points · `L` lock / unlock the day |
 | Deadlines | `Space` toggle checklist item |
 | Settings | `j` / `k` theme · `Enter` save theme · `a` accent · `b` border · `↑` / `↓` option · `Space` toggle option · `o` edit option · `r` add rule |
@@ -216,6 +251,7 @@ hackmgr [--event <slug>] [COMMAND]
 | `queue` | Print the mentor queue |
 | `present <id>` | Open the team's pitch deck |
 | `score <id> [--day 1] --presence N --presentation N --project N --teamwork N` | Record scores |
+| `backup` | Snapshot the event's data files into `<event>/backups/` now |
 
 Example `status` output:
 
@@ -256,6 +292,7 @@ no `teams.json`, the project root is used instead (the root holds the main event
   "days": ["4", "5", "6"],
   "fetch_every_sec": 30,
   "theme": "cyan",
+  "db_sync": true,
   "rules": [
     "All source code must be pushed to origin/main prior to the deadline."
   ],
@@ -299,6 +336,93 @@ Keyed by team id. Written by the team dashboard and by `goal`, `note` and `flag`
   "notes": [ { "ts": "Thu 16:30", "text": "Hardware verified." } ]
 } }
 ```
+
+## Live registrations (database sync)
+
+**hackmgr never modifies the database.** The only request it can make is a `GET` of accepted
+teams (no body, no other method; a unit test checks this). Everything hackmgr changes, such as repos,
+scores, notes and the merged team list, lives in its own local files, backed up automatically
+(see [Backups](#backups)). If you want a database you can write to, create your own; the registration
+database stays read-only.
+
+Teams register on the website, which stores them in Supabase (`teams` and `team_members`). With
+`"db_sync": true` in an event's `teams.json`, the TUI pulls **accepted** teams every 20 seconds and
+merges them into that file:
+
+- New accepted teams get the next free team number and appear in every tab right away. The status
+  line says `✓ 2 new teams from registrations: Sigma, Sunset`.
+- Known teams (matched by database id, or by name the first time) get their name, members (leader
+  first) and leader phone refreshed.
+- Local fields are never overwritten: team number, repo, seat, project and GitHub handles.
+- Teams are never deleted locally, even if they disappear from the database.
+
+The top bar shows `● DB live · 12s` (time since the last successful sync) or `● DB offline`.
+`F5` polls right away instead of waiting for the next 20 seconds. Each reply is also saved as
+`<event>/backups/registrations-latest.json`, so you keep a local copy of the registrations even if
+the database goes away.
+Turn sync on only for the event the database belongs to; it is off by default.
+
+Credentials are read from the environment, then `.env`, then `web/.env.local`:
+
+```bash
+NEXT_PUBLIC_SUPABASE_URL=https://<project>.supabase.co   # or SUPABASE_URL
+SUPABASE_SECRET_KEY=<server key>                          # or SUPABASE_SERVICE_ROLE_KEY
+```
+
+Requests go through `curl` (https only), and the key is passed on stdin so it never shows in the
+process list. The server key is needed because the tables are not readable with the public key.
+Keep `.env` out of git (it is in `.gitignore`).
+
+## Adding a team repository
+
+On **Projects** or **Teams**, select a team and press `a`, then paste the URL and press `Enter`.
+`github.com/owner/repo`, `https://…`, a trailing `.git` or `/` are all accepted.
+
+hackmgr then checks, in the background (the UI keeps working, with a spinner in the footer):
+
+1. **Format**: an https URL, `owner/repo` for GitHub. SSH URLs are refused (they need keys).
+2. **Not taken**: no other team already uses it.
+3. **Public**: `git ls-remote` answers without any credentials (your saved logins are ignored).
+4. **Has commits**: at least one branch exists.
+
+On success it clones the repo read-only into `repos/teamNN`, saves the URL, and reports:
+
+```text
+✓ #22 cothink: repo connected · public · default branch main · 3 branches · 12 commits · tracking commits
+```
+
+On failure the reason is shown in red, for example `repository is private or does not exist; ask
+the team to make it public`, and nothing is saved. A bad URL keeps the prompt open to fix it.
+
+## Backups
+
+While the TUI runs, hackmgr snapshots the selected event's data every 10 minutes, at startup, and
+right before a database merge rewrites `teams.json`:
+
+```
+<event dir>/backups/
+  2026-12-02_052034-001/        one folder per snapshot
+    teams.json  judging.json  mentor.json  checklist.json  registrations-latest.json
+  registrations-latest.json     last reply from the registration database
+```
+
+- A snapshot is only made when something changed since the previous one.
+- The newest 60 snapshots are kept; older ones are deleted.
+- `hackmgr backup` makes one by hand.
+- To restore, copy the files you need from a snapshot folder back into the event folder.
+- `backups/` is in `.gitignore`: it holds participants' personal data.
+
+## Refreshing
+
+`F5` or `Ctrl+R` from any screen:
+
+1. Re-polls the registration database immediately.
+2. Fetches and syncs every team repo that has a URL (in the background, spinner in the footer).
+3. Reports the result, for example `✓ refreshed 11 repos · 5 new commits (Nova +3, ATLAS +2)`,
+   or which teams failed.
+
+Git reads are cached for 5 seconds; a refresh clears the cache, so every screen shows the new
+commits right away. The tmux repo wall (`hackmgr watch`) keeps syncing on its own every 45 seconds.
 
 ## Read-only repositories
 

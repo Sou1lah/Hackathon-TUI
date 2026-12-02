@@ -32,7 +32,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 (false, false) => ("open", Style::default().fg(app.theme.dim)),
             };
             let day = if is_today { format!("{heading} *") } else { heading };
-            Row::new(vec![
+            (checklist_key(item, &config.start), vec![
                 Cell::from(chk).style(chk_style),
                 Cell::from(day).style(Style::default().fg(app.theme.accent)),
                 Cell::from(item.time.clone()),
