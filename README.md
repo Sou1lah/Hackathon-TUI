@@ -200,6 +200,7 @@ repository (see [Adding a team repository](#adding-a-team-repository)).
 | `g`, `G` | First / last row |
 | `/` | Filter the table (Members, Teams, Scores, Deadlines, Projects) |
 | `Enter` | Open details (team dashboard, event, queue entry) |
+| `o` | Open the selected team's repo in the default browser (not in Settings) |
 | `r`, `F5`, `Ctrl+R` | Refresh now: re-read registrations and fetch every team repo, report new commits |
 | `t` | Next theme (saved) |
 | `R` | Save a text report to `<event>/reports/` |
@@ -213,11 +214,11 @@ repository (see [Adding a team repository](#adding-a-team-repository)).
 |---|---|
 | Dashboard | `e` event picker · `m` mentor queue · `c` create event |
 | Teams, Scores | `P` launch the selected team's pitch deck |
-| Teams, Projects | `a` add or replace the selected team's repo URL (tested before saving) |
+| Teams, Projects | `a` add or replace the selected team's repo URL (tested before saving); in that prompt `Ctrl+L` lock/unlock, `Ctrl+D` delete |
 | Scores | `d` switch day · `c` next rubric field · `+` / `-` add or remove a point · `e` type all points · `L` lock / unlock the day |
 | Deadlines | `Space` toggle checklist item |
 | Settings | `j` / `k` theme · `Enter` save theme · `a` accent · `b` border · `↑` / `↓` option · `Space` toggle option · `o` edit option · `r` add rule |
-| Team dashboard | `r` refresh this team (fetch, new commits) · `↑` / `↓` goal · `Space` toggle goal · `g` add goal · `n` add note · `m` flag for mentor · `s` score · `p` pitch deck · `f` fetch · `u` pull · `k` local writable copy · `Esc` close |
+| Team dashboard | `r` refresh this team (fetch, new commits) · `o` open repo in browser · `↑` / `↓` goal · `Space` toggle goal · `g` add goal · `n` add note · `m` flag for mentor · `s` score · `p` pitch deck · `f` fetch · `u` pull · `k` local writable copy · `Esc` close |
 | Event picker | `Enter` switch · `c` create · `m` mentor queue · `r` fetch all · `f` / `p` / `k` fetch, pull, copy |
 
 ## Command line
@@ -393,6 +394,18 @@ On success it clones the repo read-only into `repos/teamNN`, saves the URL, and 
 
 On failure the reason is shown in red, for example `repository is private or does not exist; ask
 the team to make it public`, and nothing is saved. A bad URL keeps the prompt open to fix it.
+
+### Lock or delete a team's repo
+
+Press `a` on the team, then:
+
+| Key | Effect |
+|---|---|
+| `Ctrl+L` | **Lock**: freeze the team's commits. No fetch or sync for that team anywhere (refresh, `r`, the tmux wall, `hackmgr sync/fetch`), so its commit count stays where it was, e.g. at the deadline. The team shows `· locked` in Teams and Projects and `LOCKED <time>` in its dashboard. `Ctrl+L` again unlocks. |
+| `Ctrl+D` | **Delete**: asks for `y`, then clears the repo URL and removes hackmgr's local copy in `repos/teamNN`. The team's GitHub repository is never touched. |
+
+The lock is stored as `"locked_at": "2026-12-02 14:00"` on the team in `teams.json`; a locked repo's
+URL cannot be changed until it is unlocked.
 
 ## Backups
 

@@ -5,7 +5,7 @@ Add a new section at the top for every session. Dates are YYYY-MM-DD.
 
 ---
 
-## Session 2026-12-02 (speed, table filter, live registrations, add repo)
+## Session 2026-12-02 (speed, filter, live registrations, repos, backups, refresh, lock)
 
 ### Changes
 
@@ -46,8 +46,47 @@ Add a new section at the top for every session. Dates are YYYY-MM-DD.
   Names are now always `<time>-NNN`.
 - `cargo test`: 18 passed. Live: CLI backup, mirror, F5 found a real new commit.
 
+### Later the same day: refresh keys, open repo, lock/delete, stale locks
+
+- `r` refreshes from any screen (Settings keeps `r` = add rule; typed `r` in a filter or prompt
+  still types). In the team dashboard `r` refreshes only that team: `start_refresh(app, Some(id))`.
+  Shown as `[r] Refresh` in the dashboard key bar. The Event screen's old `r` (fetch_all) was
+  replaced. Titles that said "r export report" now show the real keys (`R` is the report).
+- `o` on Teams, Projects, Members, Scores and the team dashboard opens the team repo with
+  `xdg-open` (`open` on macOS) via `open_repo`. Only `http(s)://` URLs are opened. Settings keeps
+  `o` = edit option.
+- In the `a` prompt: `Ctrl+L` toggles `Team.locked_at` (commits frozen). `ensure_unlocked` re-reads
+  `teams.json` and is called by `sync_team` and `fetch_only`, so refresh, `watch` panes and the CLI
+  all skip a locked team. A locked repo URL cannot be changed. `Ctrl+D` asks `y`
+  (`PromptKind::RepoDelete`), then `delete_team_repo` clears the URL and removes `repos/teamNN`
+  under the team lock. The remote repository is never touched.
+- Stale locks: a killed or crashed process left `repos/.lockN`, and every later sync of that team
+  waited 60 s. `LockGuard` now writes its PID; `lock_is_stale` reclaims a lock whose process is gone
+  (or an old empty one older than 60 s). Test `stale_lock_detection`.
+- Launch warning: `hack-start.sh` printed "methods `max_total` and `slot_time` are never used" on
+  every start (cargo replays warnings). Both methods were only used in tests and are deleted;
+  `hack-start.sh` now builds with `--quiet`, so a launch prints nothing unless the build fails.
+- Data note: team #01's repo link and clone in `bithack-2` were deleted at 05:41:12 from the
+  user's own TUI (`a`, `Ctrl+D`, `y`), not by a test. The old URL is in
+  `events/bithack-2/backups/2026-12-02_052242-001/teams.json`; not restored (waiting for the user).
+- Commits pushed: `ce8b7ef` (speed, filter, DB sync, add repo, backups, F5), `a7dcf92` (`r` key,
+  per-team refresh, stale locks). Not yet committed: `o`, lock/delete, warning fix.
+- `cargo test`: 19 passed (added locked-repo and stale-lock tests, removed the slot-time test with
+  the dead code).
+
+### Files (later the same day)
+
+`hackmgr.rs`, `src/backup.rs` (new), `src/dbsync.rs`, `src/judging.rs`, `src/views/{mod,teams,members,projects}.rs`,
+`hack-start.sh`, `README.md`, `.gitignore`.
+
 ### Do not
 
+- Do not test destructive keys (`Ctrl+D` delete) on a team whose repo belongs to the user; use a
+  throwaway public repo on a test team and check `teams.json` against a copy afterwards.
+- Do not kill a test tmux session while a sync runs without checking `repos/.lock*` afterwards
+  (fixed now, but older binaries still leave locks).
+- Do not run `hack-start.sh` on the user's default tmux server for testing; set a short
+  `TMUX_TMPDIR` (socket paths over ~100 chars fail) and kill only that session.
 - Do not read a child process's piped stdout only after it exits: `ls-remote` on big repos fills
   the pipe and hangs. Use `output()`.
 - Do not `pkill -f` with a pattern that also matches your own shell command.
@@ -172,7 +211,8 @@ Files:
 - Load data with the existing helpers: `read_config`, `Judging::load`, `EventChecklist::load`,
   `load_mentor`, `stats`.
 - Back up `judging.json`, `teams.json`, `mentor.json` and `checklist.json` before testing by hand.
-  Testing writes to them. There is no git to restore from.
+  Testing writes to them. The code is in git now, but event data is not (`teams.json`, `events/`,
+  `backups/` are ignored); restore data from `<event>/backups/<time>-NNN/`.
 - Add new modules in `hackmgr.rs` with `#[path = "src/<file>.rs"] mod <name>;`, or they are not
   compiled.
 - Write the date and the files changed into this log at the end of each session.

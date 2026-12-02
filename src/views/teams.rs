@@ -36,7 +36,10 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 } else {
                     "●"
                 };
-                let state_label = format!("{pulse_sym} {team_state}");
+                let state_label = match &team.locked_at {
+                    Some(_) => format!("{pulse_sym} {team_state} · locked"),
+                    None => format!("{pulse_sym} {team_state}"),
+                };
 
                 (team_key(&paths, &team), vec![
                     Cell::from(format!("{:02}", team.id)),

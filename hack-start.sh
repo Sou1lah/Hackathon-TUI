@@ -12,7 +12,7 @@ for command in cargo git tmux; do
     fi
 done
 
-if ! cargo build --release --manifest-path "$ROOT/Cargo.toml"; then
+if ! cargo build --release --quiet --manifest-path "$ROOT/Cargo.toml"; then
     printf 'Could not build hackmgr.\n' >&2
     exit 1
 fi
