@@ -65,6 +65,6 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         rows,
         ["ID", "Team", "Seat", "Leader Phone", "Members", "Repo", "Presentation", "State", "Commits"],
         Some(app.selected),
-        "Teams · Enter details · P presentation · r export report",
+        "Teams · Enter details · P presentation · a add repo · r refresh · R report",
     );
 }

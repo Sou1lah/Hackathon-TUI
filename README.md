@@ -200,7 +200,7 @@ repository (see [Adding a team repository](#adding-a-team-repository)).
 | `g`, `G` | First / last row |
 | `/` | Filter the table (Members, Teams, Scores, Deadlines, Projects) |
 | `Enter` | Open details (team dashboard, event, queue entry) |
-| `F5`, `Ctrl+R` | Refresh now: re-read registrations and fetch every team repo, report new commits |
+| `r`, `F5`, `Ctrl+R` | Refresh now: re-read registrations and fetch every team repo, report new commits |
 | `t` | Next theme (saved) |
 | `R` | Save a text report to `<event>/reports/` |
 | `?` | Help |
@@ -217,7 +217,7 @@ repository (see [Adding a team repository](#adding-a-team-repository)).
 | Scores | `d` switch day · `c` next rubric field · `+` / `-` add or remove a point · `e` type all points · `L` lock / unlock the day |
 | Deadlines | `Space` toggle checklist item |
 | Settings | `j` / `k` theme · `Enter` save theme · `a` accent · `b` border · `↑` / `↓` option · `Space` toggle option · `o` edit option · `r` add rule |
-| Team dashboard | `↑` / `↓` goal · `Space` toggle goal · `g` add goal · `n` add note · `m` flag for mentor · `s` score · `p` pitch deck · `f` fetch · `u` pull · `k` local writable copy · `Esc` close |
+| Team dashboard | `r` refresh this team (fetch, new commits) · `↑` / `↓` goal · `Space` toggle goal · `g` add goal · `n` add note · `m` flag for mentor · `s` score · `p` pitch deck · `f` fetch · `u` pull · `k` local writable copy · `Esc` close |
 | Event picker | `Enter` switch · `c` create · `m` mentor queue · `r` fetch all · `f` / `p` / `k` fetch, pull, copy |
 
 ## Command line
@@ -414,7 +414,7 @@ right before a database merge rewrites `teams.json`:
 
 ## Refreshing
 
-`F5` or `Ctrl+R` from any screen:
+`r` (except in Settings, where it adds a rule), `F5` or `Ctrl+R` from any screen:
 
 1. Re-polls the registration database immediately.
 2. Fetches and syncs every team repo that has a URL (in the background, spinner in the footer).

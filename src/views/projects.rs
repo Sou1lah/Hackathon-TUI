@@ -37,6 +37,6 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         rows,
         ["Event", "Team", "Repo", "Seat", "State", "Commits"],
         Some(app.selected),
-        "Projects · read-only repository references · r export report",
+        "Projects · read-only repository references · a add repo · r refresh · R report",
     );
 }

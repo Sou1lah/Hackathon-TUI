@@ -810,14 +810,33 @@ impl LockGuard {
                 .create_new(true)
                 .open(&path)
             {
-                Ok(_) => return Ok(Self { path }),
+                Ok(mut file) => {
+                    let _ = write!(file, "{}", std::process::id());
+                    return Ok(Self { path });
+                }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    if lock_is_stale(&path) {
+                        let _ = fs::remove_file(&path);
+                        continue;
+                    }
                     thread::sleep(Duration::from_millis(100));
                 }
                 Err(error) => return Err(format!("cannot lock {}: {error}", path.display())),
             }
         }
         Err(format!("timed out waiting for lock {}", path.display()))
+    }
+}
+
+/// A lock is stale when its owner process is gone (killed or crashed), or when it is an
+/// old-style empty lock older than a minute.
+fn lock_is_stale(path: &Path) -> bool {
+    let owner = fs::read_to_string(path).ok().and_then(|text| text.trim().parse::<u32>().ok());
+    match owner {
+        Some(pid) => !Path::new(&format!("/proc/{pid}")).exists(),
+        None => fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|time| time.elapsed().unwrap_or_default() > Duration::from_secs(60)),
     }
 }
 
@@ -2679,7 +2698,7 @@ fn handle_key(app: &mut AppState, root: &Path, key: KeyEvent) -> AppResult<()> {
     if key.code == KeyCode::F(5)
         || (key.code == KeyCode::Char('r') && key.modifiers.contains(KeyModifiers::CONTROL))
     {
-        return start_refresh(app);
+        return start_refresh(app, None);
     }
     if app.team_popup {
         match key.code {
@@ -2718,6 +2737,10 @@ fn handle_key(app: &mut AppState, root: &Path, key: KeyEvent) -> AppResult<()> {
             KeyCode::Char('f') => do_team_action(app, "fetch", false)?,
             KeyCode::Char('u') => do_team_action(app, "pull", false)?,
             KeyCode::Char('k') => do_team_action(app, "fork", false)?,
+            KeyCode::Char('r') => {
+                let id = app.team_id.ok_or("no team selected")?;
+                start_refresh(app, Some(id))?;
+            }
             KeyCode::Char('p' | 'P') => {
                 let id = app.team_id.ok_or("no team selected")?;
                 let paths = app.event.as_ref().ok_or("no event selected")?;
@@ -2762,6 +2785,11 @@ fn handle_key(app: &mut AppState, root: &Path, key: KeyEvent) -> AppResult<()> {
             _ => {}
         }
         return Ok(());
+    }
+    // Plain `r` refreshes everywhere except Settings, where it adds a rule.
+    if key.code == KeyCode::Char('r') && key.modifiers.is_empty() && app.screen != UiScreen::Settings {
+        let only = if app.screen == UiScreen::Team { app.team_id } else { None };
+        return start_refresh(app, only);
     }
     if filterable(app.screen) && key.code == KeyCode::Char('/') {
         app.filter_typing = true;
@@ -2953,7 +2981,6 @@ fn handle_key(app: &mut AppState, root: &Path, key: KeyEvent) -> AppResult<()> {
             let id = selected_team_id(app, root)?;
             enter_team(app, id)?;
         }
-        (UiScreen::Event, KeyCode::Char('r')) => do_event_action(app, root, "fetch_all", false)?,
         (UiScreen::Event, KeyCode::Char('f')) => do_event_action(app, root, "fetch", false)?,
         (UiScreen::Event, KeyCode::Char('p')) => do_event_action(app, root, "pull", false)?,
         (UiScreen::Event, KeyCode::Char('k')) => do_event_action(app, root, "fork", false)?,
@@ -3315,25 +3342,36 @@ fn auto_backup(app: &mut AppState) {
 }
 
 /// Re-polls the database and syncs every team repo in the background, then reports new commits.
-fn start_refresh(app: &mut AppState) -> AppResult<()> {
+/// Refreshes every team, or only `only` (the team dashboard's `r`).
+fn start_refresh(app: &mut AppState, only: Option<u8>) -> AppResult<()> {
     if let Some(job) = &app.busy {
         return Err(format!("busy: {job}"));
     }
     let paths = app.event.clone().ok_or("no event selected")?;
-    let teams: Vec<Team> = read_config(&paths.config)?
+    let config = read_config(&paths.config)?;
+    if let Some(id) = only {
+        let team = team_by_id(&config, id)?;
+        if team.repo.trim().is_empty() {
+            return Err(format!("✗ #{id:02} {} has no repo yet · press a on Projects to add one", team.name));
+        }
+    }
+    let teams: Vec<Team> = config
         .teams
         .into_iter()
-        .filter(|team| !team.repo.trim().is_empty())
+        .filter(|team| !team.repo.trim().is_empty() && only.is_none_or(|id| team.id == id))
         .collect();
     if let Some(wake) = &app.db_wake {
         let _ = wake.send(());
     }
-    app.busy = Some(format!(
-        "Refreshing {}{} repo{}…",
-        if app.db_wake.is_some() { "registrations and " } else { "" },
-        teams.len(),
-        if teams.len() == 1 { "" } else { "s" }
-    ));
+    app.busy = Some(match only {
+        Some(id) => format!("Refreshing #{id:02} {}…", teams[0].name),
+        None => format!(
+            "Refreshing {}{} repo{}…",
+            if app.db_wake.is_some() { "registrations and " } else { "" },
+            teams.len(),
+            if teams.len() == 1 { "" } else { "s" }
+        ),
+    });
     let sender = app.bg_tx.clone();
     thread::spawn(move || {
         clear_git_cache();
@@ -3355,6 +3393,28 @@ fn start_refresh(app: &mut AppState) -> AppResult<()> {
             .iter()
             .filter_map(|entry| entry.rsplit('+').next()?.parse::<usize>().ok())
             .sum();
+        if only.is_some() {
+            let team = &teams[0];
+            let message = if !failed.is_empty() {
+                format!("✗ #{:02} {}: fetch failed (check the network or the repo)", team.id, team.name)
+            } else {
+                let last = stats(&paths, team);
+                format!(
+                    "✓ #{:02} {} refreshed · {} · {} commits · last {}",
+                    team.id,
+                    team.name,
+                    match new_commits {
+                        0 => "up to date".to_string(),
+                        1 => "1 new commit".to_string(),
+                        n => format!("{n} new commits"),
+                    },
+                    last.commits,
+                    ago(last.last)
+                )
+            };
+            let _ = sender.send(BgEvent::Refreshed(Ok(message)));
+            return;
+        }
         let mut message = format!(
             "✓ refreshed {} repo{} · {new_commits} new commit{}",
             teams.len() - failed.len(),
@@ -3846,5 +3906,30 @@ mod leaderboard_tests {
                 .collect::<Vec<_>>(),
             ["Most commits", "Newer", "Older"]
         );
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    #[test]
+    fn stale_lock_detection() {
+        let dir = std::env::temp_dir().join(format!("hackmgr-lock-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("live");
+        fs::write(&live, std::process::id().to_string()).unwrap();
+        assert!(!lock_is_stale(&live), "lock held by a running process");
+        let dead = dir.join("dead");
+        fs::write(&dead, "4000000000").unwrap();
+        assert!(lock_is_stale(&dead), "owner process does not exist");
+        let fresh = dir.join("fresh");
+        fs::write(&fresh, "").unwrap();
+        assert!(!lock_is_stale(&fresh), "new empty lock may still be getting its pid");
+        // A stale lock is reclaimed right away instead of waiting 60 s.
+        let started = Instant::now();
+        drop(LockGuard::acquire(dead.clone()).unwrap());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

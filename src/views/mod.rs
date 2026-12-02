@@ -135,7 +135,7 @@ fn draw_help(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         "c  + -            Scores: pick field, add / remove a point",
         "/                 filter table (Esc clears)",
         "a                 Projects/Teams: add repo URL + test it",
-        "F5 / Ctrl+R       refresh registrations + repos (new commits)",
+        "r / F5 / Ctrl+R   refresh registrations + repos (new commits)",
         "Space             Deadlines: toggle checklist item",
         "R                 save .txt report to <event>/reports/",
         "P                 launch presentation (pptx/pdf)",
@@ -278,6 +278,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
     )];
     let hints: &[(&str, &str)] = if app.team_popup {
         &[
+            ("r", "refresh"),
             ("↑/↓", "goals"),
             ("Space", "toggle"),
             ("g", "goal"),
@@ -292,7 +293,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
     } else {
         match app.screen {
         UiScreen::Dashboard => &[
-            ("F5", "refresh"),
+            ("r", "refresh"),
             ("e", "switch event"),
             ("Enter", "event details"),
             ("c", "create event"),
@@ -1819,7 +1820,7 @@ fn draw_team(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
     frame.render_widget(Paragraph::new(notes).block(section(theme, "MENTOR NOTES")), rows[5]);
 
     // Keys
-    let keys = [("g", "Goal"), ("Space", "Toggle"), ("s", "Score"), ("p", "Pitch"), ("n", "Note"), ("f", "Fetch"), ("u", "Pull"), ("m", "Flag"), ("Esc", "Back")];
+    let keys = [("r", "Refresh"), ("g", "Goal"), ("Space", "Toggle"), ("s", "Score"), ("p", "Pitch"), ("n", "Note"), ("f", "Fetch"), ("u", "Pull"), ("m", "Flag"), ("Esc", "Back")];
     let key_spans: Vec<Span> = keys
         .iter()
         .flat_map(|(k, label)| [Span::styled(format!("[{k}] "), bold(theme.accent)), Span::raw(format!("{label}  "))])
