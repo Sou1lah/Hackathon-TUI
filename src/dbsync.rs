@@ -84,7 +84,7 @@ pub fn load_db_config(root: &Path) -> Option<DbConfig> {
 /// curl arguments for the one request this module makes: a plain GET of accepted teams.
 fn request_args(base_url: &str) -> Vec<String> {
     let url = format!(
-        "{}/rest/v1/teams?select=id,team_name,created_at,team_members(full_name,is_leader,phone_number,created_at)&is_accepted=eq.true&order=created_at",
+        "{}/rest/v1/teams?select=id,team_name,created_at,team_members(full_name,is_leader,phone_number,email,created_at)&is_accepted=eq.true&order=created_at",
         base_url.trim_end_matches('/')
     );
     // `-K -`: the key is read from stdin so it never shows up in `ps`.
@@ -126,6 +126,9 @@ pub fn fetch_teams(db: &DbConfig) -> Result<(Vec<RemoteTeam>, String), String> {
 pub fn merge(config: &mut Config, remote: &[RemoteTeam]) -> MergeReport {
     let mut report = MergeReport::default();
     for remote_team in remote {
+        if config.deleted_teams.iter().any(|team| team.db_id.as_deref() == Some(remote_team.id.as_str())) {
+            continue;
+        }
         let name = remote_team.team_name.trim().to_string();
         let index = config
             .teams
@@ -148,17 +151,25 @@ pub fn merge(config: &mut Config, remote: &[RemoteTeam]) -> MergeReport {
             .filter(|phone| !phone.is_empty());
 
         match index {
+            // Edited in the TUI: local values win.
+            Some(index) if config.teams[index].edited => {}
             Some(index) => {
                 let team = &mut config.teams[index];
                 let before = (team.db_id.clone(), team.name.clone(), member_names(&team.members), team.phone.clone());
+                // Add-only: fill empty fields and append new people, never overwrite local data.
                 team.db_id = Some(remote_team.id.clone());
-                if !name.is_empty() {
+                if team.name.trim().is_empty() && !name.is_empty() {
                     team.name = name;
                 }
-                if !people.is_empty() {
-                    team.members = keep_handles(&team.members, &people);
+                for person in &people {
+                    let person_name = person.full_name.trim();
+                    if !person_name.is_empty()
+                        && !team.members.iter().any(|m| m.name.trim().eq_ignore_ascii_case(person_name))
+                    {
+                        team.members.push(Member { name: person_name.into(), github: String::new() });
+                    }
                 }
-                if leader_phone.is_some() {
+                if team.phone.as_deref().is_none_or(|phone| phone.trim().is_empty()) {
                     team.phone = leader_phone;
                 }
                 if before != (team.db_id.clone(), team.name.clone(), member_names(&team.members), team.phone.clone()) {
@@ -166,7 +177,8 @@ pub fn merge(config: &mut Config, remote: &[RemoteTeam]) -> MergeReport {
                 }
             }
             None => {
-                let Some(id) = config.teams.iter().map(|team| team.id).max().unwrap_or(0).checked_add(1) else {
+                let used = config.teams.iter().chain(&config.deleted_teams).map(|team| team.id);
+                let Some(id) = used.max().unwrap_or(0).checked_add(1) else {
                     continue;
                 };
                 config.teams.push(Team {
@@ -259,6 +271,25 @@ mod tests {
     }
 
     #[test]
+    fn sync_never_overwrites_local_values() {
+        let mut cfg = config(vec![Team {
+            id: 2,
+            name: "My Name".into(),
+            db_id: Some("u5".into()),
+            phone: Some("0555".into()),
+            members: vec![Member { name: "Typed By Hand".into(), github: "me".into() }],
+            ..Team::default()
+        }]);
+        let report = merge(&mut cfg, &[remote("u5", "Db Name", vec![person("Lina", true, Some("0666"), "1")])]);
+        let team = &cfg.teams[0];
+        assert_eq!((team.name.as_str(), team.phone.as_deref()), ("My Name", Some("0555")));
+        assert_eq!(member_names(&team.members), vec!["Typed By Hand", "Lina"]);
+        assert_eq!(team.members[0].github, "me");
+        assert_eq!(report.updated, 1);
+        assert!(!merge(&mut cfg, &[remote("u5", "Db Name", vec![person("Lina", true, Some("0666"), "1")])]).changed());
+    }
+
+    #[test]
     fn database_request_is_read_only() {
         let args = request_args("https://example.supabase.co/");
         let method = args.iter().position(|arg| arg == "--request").map(|i| args[i + 1].as_str());
@@ -274,5 +305,16 @@ mod tests {
         let mut cfg = config(vec![Team { id: 1, name: "Gone".into(), ..Team::default() }]);
         merge(&mut cfg, &[]);
         assert_eq!(cfg.teams.len(), 1);
+    }
+
+    #[test]
+    fn keeps_edited_teams_and_skips_deleted_teams() {
+        let extra = Member { name: "Omar".into(), github: String::new() };
+        let mut cfg = config(vec![Team { id: 1, name: "Mine".into(), db_id: Some("u1".into()), members: vec![extra], edited: true, ..Team::default() }]);
+        cfg.deleted_teams.push(Team { id: 5, db_id: Some("u2".into()), ..Team::default() });
+        merge(&mut cfg, &[remote("u1", "A", vec![person("Lina", true, None, "1")]), remote("u2", "B", vec![]), remote("u3", "C", vec![])]);
+        assert_eq!((cfg.teams[0].name.as_str(), member_names(&cfg.teams[0].members)), ("Mine", vec!["Omar".to_string()]));
+        let ids: Vec<u8> = cfg.teams.iter().map(|team| team.id).collect();
+        assert_eq!(ids, vec![1, 6], "deleted u2 stays gone and its id 5 is not reused");
     }
 }

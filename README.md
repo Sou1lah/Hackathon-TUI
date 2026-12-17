@@ -146,8 +146,9 @@ fetch / pull / copy its repo.
 
 ### 4 Scores
 
-The judging board for the selected day. Columns follow the rubric in `judging.json`, then day total,
-both day totals, weighted result and rank (top three are starred). Score with `c` (pick column) and
+The judging board for the selected day: Presence (members present / marked over all nights, plus how
+many girls and boys were out), Validation, PowerPoint, Creativity, day total, result and rank (top three
+are starred). The result is 25% for each of the four. Score with `c` (pick column) and
 `+` / `-`, or `e` to type all points for a team at once. `L` locks the day, `d` switches day. See
 [Judging](#judging-and-pitch-decks).
 
@@ -201,9 +202,10 @@ repository (see [Adding a team repository](#adding-a-team-repository)).
 | `/` | Filter the table (Members, Teams, Scores, Deadlines, Projects) |
 | `Enter` | Open details (team dashboard, event, queue entry) |
 | `o` | Open the selected team's repo in the default browser (not in Settings) |
-| `r`, `F5`, `Ctrl+R` | Refresh now: re-read registrations and fetch every team repo, report new commits |
+| `r` | Refresh the selected team's repo (Teams, Projects, Scores, Members, team dashboard); elsewhere refresh everything |
+| `R`, `F5`, `Ctrl+R` | Refresh everything: re-read registrations and fetch every team repo, report new commits |
 | `t` | Next theme (saved) |
-| `R` | Save a text report to `<event>/reports/` |
+| `x` | Save a text report to `<event>/reports/` |
 | `?` | Help |
 | `Esc`, `Backspace` | Close overlay / go back |
 | `q` | Quit |
@@ -214,11 +216,13 @@ repository (see [Adding a team repository](#adding-a-team-repository)).
 |---|---|
 | Dashboard | `e` event picker · `m` mentor queue · `c` create event |
 | Teams, Scores | `P` launch the selected team's pitch deck |
+| Teams | `e` edit the selected team · `n` new team · `M` add a member · `D` delete the selected team (confirm with `y`) |
 | Teams, Projects | `a` add or replace the selected team's repo URL (tested before saving); in that prompt `Ctrl+L` lock/unlock, `Ctrl+D` delete |
 | Scores | `d` switch day · `c` next rubric field · `+` / `-` add or remove a point · `e` type all points · `L` lock / unlock the day |
 | Deadlines | `Space` toggle checklist item |
+| Presence (tab 8) | `p` / `Enter` present · `w` went home · `a` absent · `Space` cycle · `Backspace` clear · `P` whole team present · `f` girl · `b` boy · `n` / `N` next / previous night |
 | Settings | `j` / `k` theme · `Enter` save theme · `a` accent · `b` border · `↑` / `↓` option · `Space` toggle option · `o` edit option · `r` add rule |
-| Team dashboard | `r` refresh this team (fetch, new commits) · `o` open repo in browser · `↑` / `↓` goal · `Space` toggle goal · `g` add goal · `n` add note · `m` flag for mentor · `s` score · `p` pitch deck · `f` fetch · `u` pull · `k` local writable copy · `Esc` close |
+| Team dashboard | `r` refresh this team (fetch, new commits) · `R` refresh everything · `e` edit team · `M` add member · `o` open repo in browser · `↑` / `↓` goal · `Space` toggle goal · `g` add goal · `n` add note · `m` flag for mentor · `s` score · `p` pitch deck · `f` fetch · `u` pull · `k` local writable copy · `Esc` close |
 | Event picker | `Enter` switch · `c` create · `m` mentor queue · `r` fetch all · `f` / `p` / `k` fetch, pull, copy |
 
 ## Command line
@@ -251,7 +255,7 @@ hackmgr [--event <slug>] [COMMAND]
 | `flag <id>` | Toggle "needs mentor" |
 | `queue` | Print the mentor queue |
 | `present <id>` | Open the team's pitch deck |
-| `score <id> [--day 1] --presence N --presentation N --project N --teamwork N` | Record scores |
+| `score <id> [--day 1] <points...>` | Record scores: day 1 `validation`, day 2 `powerpoint creativity` |
 | `backup` | Snapshot the event's data files into `<event>/backups/` now |
 
 Example `status` output:
@@ -280,7 +284,7 @@ no `teams.json`, the project root is used instead (the root holds the main event
   slides/          pitch decks: teamNN*.pptx / teamNN*.pdf
   repos/teamNN/    read-only clone per team
   hooks/           blocking git hooks shared by all clones
-  reports/         text reports saved with R
+  reports/         text reports saved with x
 ```
 
 ### teams.json
@@ -352,9 +356,10 @@ merges them into that file:
 
 - New accepted teams get the next free team number and appear in every tab right away. The status
   line says `✓ 2 new teams from registrations: Sigma, Sunset`.
-- Known teams (matched by database id, or by name the first time) get their name, members (leader
-  first) and leader phone refreshed.
-- Local fields are never overwritten: team number, repo, seat, project and GitHub handles.
+- Known teams (matched by database id, or by name the first time) only gain what is missing:
+  people not listed yet are appended, and an empty name or leader phone is filled in.
+- Nothing you entered is ever overwritten: team name, members, phone, team number, repo, seat,
+  project and GitHub handles. Teams edited in the TUI (`"edited": true`) are skipped entirely.
 - Teams are never deleted locally, even if they disappear from the database.
 
 The top bar shows `● DB live · 12s` (time since the last successful sync) or `● DB offline`.
@@ -427,15 +432,43 @@ right before a database merge rewrites `teams.json`:
 
 ## Refreshing
 
-`r` (except in Settings, where it adds a rule), `F5` or `Ctrl+R` from any screen:
+`R`, `F5` or `Ctrl+R` from any screen (or `r` where no team is selected; Settings `r` adds a rule):
 
 1. Re-polls the registration database immediately.
 2. Fetches and syncs every team repo that has a URL (in the background, spinner in the footer).
 3. Reports the result, for example `✓ refreshed 11 repos · 5 new commits (Nova +3, ATLAS +2)`,
    or which teams failed.
 
+`r` on a selected team fetches only that team's repo.
+
 Git reads are cached for 5 seconds; a refresh clears the cache, so every screen shows the new
 commits right away. The tmux repo wall (`hackmgr watch`) keeps syncing on its own every 45 seconds.
+
+## Mentors
+
+An event's mentors are a `"mentors"` list in its `teams.json`, for example
+`"mentors": ["Sara Daas", "Asma Chebli"]`. They show on the dashboard (Mentors panel before the
+event goes live, and the "Mentors confirmed" readiness row). Edit the list in `teams.json`.
+
+## Editing teams
+
+- `e` (Teams tab or team dashboard) opens the team editor: a table with name, project, seat,
+  leader phone, repo, and each member's name and GitHub handle. `↑` / `↓` move, `Enter` edits
+  the row in place, `a` adds a member, `d` deletes the member on that row (or clears an optional
+  field), `Esc` closes. Enter on Repo opens the usual tested repo prompt.
+- `n` (Teams tab) creates a team with the next free id and opens the editor.
+- `M` (Teams tab or team dashboard) adds a member (`Name` or `Name, github`).
+- The registration database sync is add-only: it adds new teams, appends people the team does
+  not list yet, and fills an empty name or phone. It never overwrites or removes anything you
+  typed, in the TUI, the CLI or `teams.json` by hand. Repo, seat, project and GitHub handles are
+  never touched.
+- Any edit in the TUI also marks the team `"edited": true`, and the sync then skips that team
+  completely, so a member you deleted is not added back. Delete members in the TUI editor
+  (deleting one by hand in `teams.json` lets the sync add them again).
+- `D` (Teams tab) deletes a team after a `y` confirmation. A backup is taken first; the team
+  moves to `deleted_teams` in `teams.json`, so the database sync does not re-add it and its id
+  is never reused. Its repo copy, mentor notes and scores stay on disk.
+- The team dashboard's recent commits show the commit time (`HH:MM`, local time).
 
 ## Read-only repositories
 
@@ -464,8 +497,8 @@ For real enforcement on private repositories, clone with a read-only token.
   ],
   "weights": [40, 60],
   "rubric": [
-    { "name": "Presence", "max": 5 }, { "name": "Presentation", "max": 5 },
-    { "name": "Final Project", "max": 5 }, { "name": "Team Work", "max": 5 }
+    { "name": "Presence", "max": 5 }, { "name": "Validation", "max": 5 },
+    { "name": "PowerPoint", "max": 5 }, { "name": "Creativity", "max": 5 }
   ],
   "slides_dir": "slides",
   "viewer": "xdg-open",
@@ -476,15 +509,20 @@ For real enforcement on private repositories, clone with a read-only token.
 }
 ```
 
-- Day 1 scores the first two rubric fields (presence, participation); day 2 scores all four.
-  The result is the weighted sum of both days (40 / 60 by default).
+- Presence is not typed: it comes from the night roll calls on the Presence tab, stored in
+  `judging.json` under `presence` (marks per night and member, and each member's gender). Went home
+  and absent both count as not present for boys. Girls are allowed to be away: a girl not present is
+  left out of the count (an all-girl team keeps full presence). `presence.labels` names a roll call
+  (e.g. `"3": "Day 3 morning (Dec 5)"`); unnamed ones show as Night N.
+- Day 1 scores Validation; day 2 scores PowerPoint and Creativity. The result gives each rubric item
+  an equal share (25% each); `weights` is no longer used.
 - `L` locks a day so no score changes by accident. With `auto_next`, the cursor moves to the next team.
 - `reveal` shows the leaderboard rank column.
 - Pitch decks go in `slides/` named `teamNN_*.pptx` (or `.ppt`, `.odp`) with a `teamNN_*.pdf` backup. `P` / `p` opens the
   deck with `viewer`; the team dashboard warns when the PDF backup is missing and `require_pdf` is on.
 - All of these can be edited live in **Settings**.
 
-`R` writes a plain-text report (teams, scores, ranking, checklist) to `<event>/reports/`, with a
+`x` writes a plain-text report (teams, scores, ranking, checklist) to `<event>/reports/`, with a
 timestamp so older reports are kept.
 
 ## Themes

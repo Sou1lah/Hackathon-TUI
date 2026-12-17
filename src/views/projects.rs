@@ -29,6 +29,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                     Cell::from(state_label)
                         .style(Style::default().fg(state_color(&app.theme, &team_state))),
                     Cell::from(format!("{}c", activity.commits)).style(Style::default().fg(app.theme.accent)),
+                    Cell::from(branch_summary(&activity)),
                 ])
             })
         })
@@ -38,8 +39,8 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         app,
         area,
         rows,
-        ["Event", "Team", "Repo", "Seat", "State", "Commits"],
+        ["Event", "Team", "Repo", "Seat", "State", "Commits", "Branches"],
         Some(app.selected),
-        "Projects · read-only repository references · a add repo · r refresh · R report",
+        "Projects · read-only repository references · a add repo · b backup all · r refresh team · R refresh all · x report",
     );
 }

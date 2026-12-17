@@ -5,6 +5,127 @@ Add a new section at the top for every session. Dates are YYYY-MM-DD.
 
 ---
 
+## Session 2026-12-04 (night presence, new rubric)
+
+### Changes
+
+- `judging.rs`: rubric is now Presence, Validation, PowerPoint, Creativity, 25% each (`weighted`).
+  Presence comes from `Judging.presence` (night -> team -> member -> `Mark` present/home/absent, plus
+  `gender` F/M per member); `tally` counts present / marked and girls / boys out. Day 1 types
+  Validation, day 2 PowerPoint and Creativity.
+- New Presence tab (8, `src/views/presence.rs`, `presence_key`): one row per member, single-key marks,
+  `P` marks a whole team, `n`/`N` picks the night.
+- Scores tab: Presence column shows `present/marked · out N girls M boys`. CLI `score <id> --day N <points...>`.
+- Data: night 1 moved from the temporary `presence.json` into `events/bithack-2/judging.json`
+  (backup `judging.json.bak-2026-12-04`); MATRIX night 1 is now 2/3 after removing Mohamed Amine Touati.
+- Later: girls marked went home are excused (`Tally.excused`, `ratio`); girls marked absent still count.
+- 2026-12-05: girls not present are excused whatever the mark (only boys lose presence); `girls_out`
+  removed. `Presence.labels` names roll calls. Roll call 3 = "Day 3 morning (Dec 5)" imported from the
+  database `attendance_check_ins` (by `checked_in_at`, because the attendance app stores 12-04 morning
+  check-ins with `date_local` 2026-12-03). Missing genders filled from the database. Backup
+  `judging.json.bak-2026-12-05`.
+- 2026-12-05: roll call 2 = "Day 2 morning (Dec 4)" from `~/Downloads/bithack-attendance-day-1.csv` (mislabelled day 1); present/unmatched rows count as present. Backup `judging.json.bak-2026-12-05b`.
+- 2026-12-05: roll calls renumbered in time order: 3 = "Night 2 (Dec 4)" (only Hack_aura, Nova, Sunset reported), 4 = "Day 3 morning (Dec 5)". Backup `judging.json.bak-2026-12-05c`.
+- The help flag already existed (`m`, NEEDS column); unchanged.
+
+### Checked
+
+- `cargo test`: 22 passed (new `tally_counts_nights_and_gender`, updated weighting test).
+- TUI in tmux on a scratch copy: marked night 2, Scores showed 5/6 · out 1 girl and 40.8% after +4 validation.
+
+---
+
+## Session 2026-12-02 (mentors)
+
+### Changes
+
+- `Config.mentors: Vec<String>` (skipped in JSON when empty). Dashboard: "Mentors confirmed"
+  readiness row lists them; Mentors panel lists them before the event is live.
+- `events/bithack-2/teams.json`: mentors Sara Daas, Asma Chebli, Imed Eddine Semassel.
+
+### Checked
+
+- `cargo test` passes; dashboard shows the three names; the list survives a TUI run.
+
+---
+
+## Session 2026-12-02 (add-only database sync)
+
+### Changes
+
+- `dbsync::merge` no longer overwrites linked teams: it fills an empty name or phone and appends
+  people not already listed (matched by name, case-insensitive). Teams with `edited` are still
+  skipped. New test `sync_never_overwrites_local_values`.
+
+### Checked
+
+- `cargo test`: 21 passed. Dry run against `backups/registrations-latest.json`: no changes for
+  `bithack-2`.
+
+---
+
+## Session 2026-12-02 (BitHack 2.0 plan in Deadlines)
+
+### Changes
+
+- `events/bithack-2/checklist.json` replaced with the 35 items of the BitHack 2.0 organizing plan
+  (Thu 3 to Sun 6 December). Old file: `checklist.json.bak-2026-12-02`.
+- `events/bithack-2/teams.json`: `start` = `2026-12-03 14:00`, `deadline` = `2026-12-05 14:00`
+  (the plan's 48 h timer; day headings come from `start`). Old file: `teams.json.bak-2026-12-02c`.
+- Deadlines table uses fitted widths via new `draw_table_sized`; other tables are unchanged.
+
+### Checked
+
+- `cargo test` passes; Deadlines tab shows all 35 items under the right dates with full titles.
+
+---
+
+## Session 2026-12-02 (team editor)
+
+### Changes
+
+- Team editor popup (`e` on Teams tab or team dashboard): `editor_rows` lists name, project,
+  seat, phone, repo, then name/GitHub per member. `Enter` opens `PromptKind::EditField`
+  prefilled (`edit_team_field`); Repo row reuses `PromptKind::RepoUrl`; `a` add member;
+  `d` deletes a member or clears an optional field (`clear_team_field`). State: `AppState.editor`.
+- `n` on Teams: `PromptKind::NewTeam` / `new_team`, next id over teams and `deleted_teams`.
+- Sync rule changed: instead of per-member `local`, any TUI edit sets `Team.edited`, and
+  `dbsync::merge` leaves edited teams alone.
+
+### Checked
+
+- `cargo build`, `cargo test` (20 passed, `keeps_edited_teams_and_skips_deleted_teams`).
+- tmux on a scratch copy (`HACKMGR_ROOT`): edited seat, deleted a member, added a member,
+  created a team; `teams.json` showed the changes and `"edited": true`.
+
+---
+
+## Session 2026-12-02 (commit times, r/R refresh split, add member, delete team)
+
+### Changes
+
+- Team dashboard RECENT COMMITS shows each commit's local time `HH:MM` (`%ad` with
+  `--date=format-local:%H:%M`).
+- `r` refreshes only the selected team on Teams, Projects, Scores, Members and the team
+  dashboard (elsewhere it still refreshes everything). `R` / `F5` / `Ctrl+R` refresh everything.
+  The text report moved from `R` to `x`.
+- `M` (Teams tab, team dashboard) adds a member via `PromptKind::AddMember` (`Name` or
+  `Name, github`, max 4, no duplicate names).
+- `D` (Teams tab) deletes a team after `y` (`PromptKind::DeleteTeam`). Backup first, then the team
+  moves to `Config.deleted_teams`; `dbsync::merge` skips their `db_id`s and never reuses their ids.
+  Repo copy, mentor notes and scores stay on disk.
+
+### Files
+
+`hackmgr.rs`, `src/dbsync.rs`, `src/views/{mod,teams,projects,members,scores,deadlines}.rs`, `README.md`.
+
+### Checked
+
+- `cargo build`, `cargo test`: 20 passed .
+- TUI in tmux: team dashboard footer shows `R`/`M`; `M` and `D` prompts open with the right titles.
+
+---
+
 ## Session 2026-12-02 (speed, filter, live registrations, repos, backups, refresh, lock)
 
 ### Changes

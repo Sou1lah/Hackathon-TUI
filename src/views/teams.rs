@@ -68,6 +68,6 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         rows,
         ["ID", "Team", "Seat", "Leader Phone", "Members", "Repo", "Presentation", "State", "Commits"],
         Some(app.selected),
-        "Teams · Enter details · P presentation · a add repo · r refresh · R report",
+        "Teams · Enter details · e edit · n new · D delete · a add repo · r refresh team · R refresh all · x report",
     );
 }

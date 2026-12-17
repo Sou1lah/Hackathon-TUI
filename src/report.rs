@@ -52,7 +52,10 @@ pub fn generate_text_report(config_path: &Path) -> Result<PathBuf, String> {
             judging.day_max(day)
         ));
     }
-    line(format!("Total: {} pts, shown as % of max", judging.day_max(0) + judging.day_max(1)));
+    line(format!(
+        "Result: {} equal shares; Presence = members present / marked over all nights",
+        judging.rubric.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")
+    ));
     line(String::new());
 
     line("[2] TEAMS".into());
@@ -82,6 +85,14 @@ pub fn generate_text_report(config_path: &Path) -> Result<PathBuf, String> {
         line(format!("  Repo:    {}", get("repo")));
         line(format!("  Members: {}", members.join(", ")));
         line(format!("  Slides:  {slides}"));
+        let t = judging.tally(id, None);
+        line(format!(
+            "  Presence: {}/{} (boys out: {}; girls away, excused: {})",
+            t.present,
+            t.counted(),
+            t.boys_out,
+            t.excused
+        ));
         for day in 0..2 {
             let detail = match judging.score(id, day) {
                 Some(s) => {

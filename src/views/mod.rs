@@ -13,6 +13,7 @@ mod dashboard;
 mod deadlines;
 mod events;
 mod members;
+mod presence;
 mod projects;
 mod scores;
 mod settings;
@@ -26,7 +27,7 @@ pub fn current_anim_frame(rate_ms: u64, frame_count: usize) -> usize {
     ((millis / rate_ms) % frame_count.max(1) as u64) as usize
 }
 
-const TABS: [(&str, UiScreen); 7] = [
+const TABS: [(&str, UiScreen); 8] = [
     ("Dashboard", UiScreen::Dashboard),
     ("Members", UiScreen::Members),
     ("Teams", UiScreen::Teams),
@@ -34,6 +35,7 @@ const TABS: [(&str, UiScreen); 7] = [
     ("Deadlines", UiScreen::Deadlines),
     ("Projects", UiScreen::Projects),
     ("Settings", UiScreen::Settings),
+    ("Presence", UiScreen::Presence),
 ];
 
 pub fn draw_ui(frame: &mut Frame<'_>, app: &AppState, root: &Path) {
@@ -78,9 +80,13 @@ pub fn draw_ui(frame: &mut Frame<'_>, app: &AppState, root: &Path) {
         UiScreen::Deadlines => deadlines::draw(frame, app, content),
         UiScreen::Projects => projects::draw(frame, app, content),
         UiScreen::Settings => settings::render(frame, app, content),
+        UiScreen::Presence => presence::draw(frame, app, content),
     }
     if app.team_popup {
         draw_team(frame, app, content);
+    }
+    if let Some((team_id, row)) = app.editor {
+        draw_editor(frame, app, team_id, row, content);
     }
     draw_footer(frame, app, area);
     if let Some((kind, value)) = &app.prompt {
@@ -111,6 +117,26 @@ pub fn draw_ui(frame: &mut Frame<'_>, app: &AppState, root: &Path) {
                 };
                 repo_title.as_str()
             }
+            PromptKind::NewTeam => "New team name · Enter create · Esc cancel",
+            PromptKind::EditField(id, row) => {
+                let label = active_config(app)
+                    .and_then(|(_, config)| config.teams.into_iter().find(|team| team.id == *id))
+                    .and_then(|team| editor_rows(&team).get(*row).map(|r| r.0.trim().to_string()))
+                    .unwrap_or_default();
+                repo_title = format!("#{id:02} {label} · Enter save · Esc cancel");
+                repo_title.as_str()
+            }
+            PromptKind::AddMember(id) | PromptKind::DeleteTeam(id) => {
+                let name = active_config(app)
+                    .and_then(|(_, config)| config.teams.into_iter().find(|team| team.id == *id))
+                    .map(|team| team.name)
+                    .unwrap_or_default();
+                repo_title = match kind {
+                    PromptKind::AddMember(_) => format!("New member of #{id:02} {name} · Name or Name, github · Enter add · Esc cancel"),
+                    _ => format!("Delete team #{id:02} {name}? Repo, notes and scores stay on disk · type y + Enter · Esc cancel"),
+                };
+                repo_title.as_str()
+            }
             PromptKind::Goal => "New goal",
             PromptKind::Note => "Mentor note",
             PromptKind::EventName => "New event name",
@@ -118,16 +144,16 @@ pub fn draw_ui(frame: &mut Frame<'_>, app: &AppState, root: &Path) {
             PromptKind::EventDeadline => "Event deadline (YYYY-MM-DD HH:MM)",
             PromptKind::Rule => "New event rule",
             PromptKind::Score => if app.score_day == 0 {
-                "Day 1 points: Presence Participation (e.g. 5 4)"
+                "Day 1 points: Validation (e.g. 4)"
             } else {
-                "Day 2 points: Presence Participation Presentation Final (e.g. 5 4 5 5)"
+                "Day 2 points: PowerPoint Creativity (e.g. 5 4)"
             },
             PromptKind::OptionValue => "Edit setting option value",
         };
         let popup = centered_rect(70, 5, area);
         frame.render_widget(Clear, popup);
         frame.render_widget(
-            Paragraph::new(format!("{value}_"))
+            Paragraph::new(prompt_line(value, app.prompt_cursor))
                 .block(panel(&app.theme, title))
                 .style(Style::default().fg(app.theme.fg).bg(app.theme.bg))
                 .wrap(Wrap { trim: true }),
@@ -139,11 +165,24 @@ pub fn draw_ui(frame: &mut Frame<'_>, app: &AppState, root: &Path) {
     }
 }
 
+/// Prompt text with the character under the cursor shown reversed.
+fn prompt_line(value: &str, cursor: Option<usize>) -> Line<'static> {
+    let at = cursor.unwrap_or(value.len()).min(value.len());
+    let (before, rest) = value.split_at(at);
+    let under = rest.chars().next().map_or(" ".to_string(), String::from);
+    let after = rest.get(under.len().min(rest.len())..).unwrap_or("");
+    Line::from(vec![
+        Span::raw(before.to_string()),
+        Span::styled(under, Style::default().add_modifier(Modifier::REVERSED)),
+        Span::raw(after.to_string()),
+    ])
+}
+
 fn draw_help(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
-    let popup = centered_rect(58, 21, area);
+    let popup = centered_rect(58, 26, area);
     frame.render_widget(Clear, popup);
     let lines = [
-        "1-7 / Tab / h l   switch tabs",
+        "1-8 / Tab / h l   switch tabs (8 = Presence)",
         "j k / arrows      move selection",
         "g G               first / last row",
         "t                 next theme (saved)",
@@ -153,9 +192,15 @@ fn draw_help(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         "/                 filter table (Esc clears)",
         "a                 Projects/Teams: add repo URL + test it",
         "o                 open the team's repo in the browser",
-        "r / F5 / Ctrl+R   refresh registrations + repos (new commits)",
+        "b                 Projects: full repo per team in backups/projects/<team>/",
+        "r                 refresh selected team's repo (new commits)",
+        "R / F5 / Ctrl+R   refresh registrations + all repos",
+        "e                 Teams / team view: edit team + members",
+        "n                 Teams: new team",
+        "M                 Teams / team view: add a member",
+        "D                 Teams: delete the selected team",
         "Space             Deadlines: toggle checklist item",
-        "R                 save .txt report to <event>/reports/",
+        "x                 save .txt report to <event>/reports/",
         "P                 launch presentation (pptx/pdf)",
         "Enter             select / open details",
         "f u k s p         team: fetch / pull / local copy / score / pitch",
@@ -268,6 +313,38 @@ fn tab_line(app: &AppState) -> Line<'static> {
     Line::from(spans)
 }
 
+/// Team editor: every field as a table row, edited in place with Enter.
+fn draw_editor(frame: &mut Frame<'_>, app: &AppState, team_id: u8, row: usize, area: Rect) {
+    let Some(team) = active_config(app).and_then(|(_, config)| config.teams.into_iter().find(|t| t.id == team_id)) else {
+        return;
+    };
+    let rows = editor_rows(&team);
+    let popup = centered_rect(70, rows.len() as u16 + 5, area);
+    frame.render_widget(Clear, popup);
+    let theme = &app.theme;
+    let table_rows = rows.iter().map(|(label, value)| {
+        Row::new(vec![
+            Cell::from(label.clone()).style(Style::default().fg(theme.dim)),
+            Cell::from(if value.is_empty() { "-".to_string() } else { value.clone() }),
+        ])
+    });
+    let title = format!(
+        " Edit #{team_id:02} {}{} · ↑↓ move · Enter edit · a add member · d delete/clear · Esc close ",
+        team.name,
+        if team.edited { " · local edits (sync skips it)" } else { "" }
+    );
+    let mut state = TableState::default();
+    state.select(Some(row.min(rows.len().saturating_sub(1))));
+    frame.render_stateful_widget(
+        Table::new(table_rows, [Constraint::Length(18), Constraint::Min(10)])
+            .block(panel(theme, title))
+            .style(Style::default().fg(theme.fg).bg(theme.bg))
+            .row_highlight_style(Style::default().fg(theme.bg).bg(theme.accent).add_modifier(Modifier::BOLD)),
+        popup,
+        &mut state,
+    );
+}
+
 fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
     if area.height == 0 {
         return;
@@ -297,6 +374,9 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
     let hints: &[(&str, &str)] = if app.team_popup {
         &[
             ("r", "refresh"),
+            ("R", "refresh all"),
+            ("e", "edit"),
+            ("M", "add member"),
             ("o", "open repo"),
             ("↑/↓", "goals"),
             ("Space", "toggle"),
@@ -356,7 +436,7 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
             ("c", "field"),
             ("+/-", "points"),
             ("e", "type all"),
-            ("R", "report"),
+            ("x", "report"),
             ("L", "lock day"),
             ("Enter", "open team"),
             ("P", "launch PPTX"),
@@ -365,6 +445,10 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         ],
         UiScreen::Teams => &[
             ("/", "filter"),
+            ("r/R", "refresh team/all"),
+            ("e", "edit"),
+            ("n", "new team"),
+            ("D", "delete team"),
             ("a", "add repo"),
             ("o", "open repo"),
             ("Enter", "team details"),
@@ -388,7 +472,9 @@ fn draw_footer(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         ],
             UiScreen::Projects => &[
                 ("/", "filter"),
+                ("r/R", "refresh team/all"),
                 ("a", "add repo"),
+                ("b", "backup all"),
                 ("o", "open repo"),
                 ("j/k", "move"),
                 ("Enter", "team details"),
@@ -904,7 +990,11 @@ fn draw_readiness(frame: &mut Frame<'_>, app: &AppState, config: &Config, area: 
                 )
             },
         ),
-        ("Mentors confirmed", None, "-".into()),
+        (
+            "Mentors confirmed",
+            Some(!config.mentors.is_empty()),
+            if config.mentors.is_empty() { "-".into() } else { config.mentors.join(", ") },
+        ),
         (
             "Seats assigned",
             Some(seated == config.teams.len()),
@@ -1062,6 +1152,11 @@ fn draw_mentors(frame: &mut Frame<'_>, app: &AppState, root: &Path, config: &Con
                 ),
             ]));
         }
+    }
+    if !live {
+        lines.extend(config.mentors.iter().map(|name| {
+            Line::from(vec![Span::styled("• ", Style::default().fg(app.theme.accent)), Span::raw(name.clone())])
+        }));
     }
     if lines.is_empty() {
         lines.push(Line::from(Span::styled(
@@ -1286,6 +1381,21 @@ fn draw_table<const N: usize>(
     selected: Option<usize>,
     title: &str,
 ) {
+    draw_table_sized(frame, app, area, rows, headers, selected, title, vec![Constraint::Ratio(1, N as u32); N]);
+}
+
+/// `draw_table` with explicit column widths (one per header).
+#[allow(clippy::too_many_arguments)]
+fn draw_table_sized<const N: usize>(
+    frame: &mut Frame<'_>,
+    app: &AppState,
+    area: Rect,
+    rows: Vec<KeyedRow>,
+    headers: [&str; N],
+    selected: Option<usize>,
+    title: &str,
+    columns: Vec<Constraint>,
+) {
     let filter = if filterable(app.screen) { app.filter.as_str() } else { "" };
     let total = rows.len();
     let dim = Style::default().fg(app.theme.dim);
@@ -1300,7 +1410,7 @@ fn draw_table<const N: usize>(
     let shown = rows.len();
 
     let mut widths = vec![Constraint::Length(4)];
-    widths.extend(vec![Constraint::Ratio(1, N as u32); N]);
+    widths.extend(columns);
     let header = Row::new(std::iter::once("  #").chain(headers).map(Cell::from)).style(
         Style::default()
             .fg(app.theme.dim)
@@ -1742,24 +1852,47 @@ fn draw_team(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         rows[2],
     );
 
-    // Recent commits: tag, author first name, subject
+    // Recent commits: time (HH:MM), tag, author first name, subject
+    // All remote branches; commits off the default branch get a [branch] tag.
     let reference = ref_name(paths, &team);
     let max_commits = rows[3].height.saturating_sub(1).max(1).to_string();
-    let log = if reference.is_empty() {
+    let log = if activity.branches.is_empty() {
         Err("no local repository history".to_string())
     } else {
-        git_cached(paths, &team, &["log", &reference, "-n", &max_commits, "--format=%an\x1f%s"])
+        git_cached(
+            paths,
+            &team,
+            &[
+                "log",
+                "--remotes=origin",
+                "--source",
+                "-n",
+                &max_commits,
+                "--format=%ad\x1f%an\x1f%S\x1f%s",
+                "--date=format-local:%H:%M",
+            ],
+        )
     };
     let commit_lines: Vec<Line> = match log {
         Ok(log) if !log.trim().is_empty() => log
             .lines()
-            .filter_map(|line| line.split_once('\x1f'))
-            .map(|(author, msg)| {
+            .filter_map(|line| {
+                let mut fields = line.splitn(4, '\x1f');
+                Some((fields.next()?, fields.next()?, fields.next()?, fields.next()?))
+            })
+            .map(|(time, author, source, msg)| {
                 let (color, tag) = commit_tag(msg, theme);
                 let first = author.split_whitespace().next().unwrap_or(author);
+                let branch = if source == reference || source.ends_with("/HEAD") {
+                    String::new()
+                } else {
+                    format!("[{}] ", source.strip_prefix("origin/").unwrap_or(source))
+                };
                 Line::from(vec![
+                    Span::styled(format!("{time} "), dim),
                     Span::styled(format!("{tag} "), Style::default().fg(color)),
                     Span::styled(format!("{first:<12}"), Style::default().fg(Color::Cyan)),
+                    Span::styled(branch, Style::default().fg(theme.warn)),
                     Span::raw(msg.to_string()),
                 ])
             })
@@ -1767,7 +1900,9 @@ fn draw_team(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         Ok(_) => vec![Line::from(Span::styled("No commits yet.", dim))],
         Err(error) => vec![Line::from(Span::styled(error, dim))],
     };
-    frame.render_widget(Paragraph::new(commit_lines).block(section(theme, "RECENT COMMITS")), rows[3]);
+    let branch_names: Vec<&str> = activity.branches.iter().map(|(name, _)| name.as_str()).collect();
+    let commits_title = format!("RECENT COMMITS · branches: {}", branch_names.join(", "));
+    frame.render_widget(Paragraph::new(commit_lines).block(section(theme, &commits_title)), rows[3]);
 
     // Goals | Judging & presentation
     let lower = Layout::default()
@@ -1809,17 +1944,18 @@ fn draw_team(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         };
         Line::from(vec![Span::styled(format!("Day {:<12}", day + 1), dim), Span::styled(value, bold(theme.fg))])
     };
-    let total = judging.total(team.id, 0).unwrap_or(0) + judging.total(team.id, 1).unwrap_or(0);
+    let presence = judging.tally(team.id, None);
     frame.render_widget(
         Paragraph::new(vec![
+            Line::from(vec![
+                Span::styled(format!("{:<16}", "Presence"), dim),
+                Span::styled(scores::presence_text(&presence), bold(theme.fg)),
+            ]),
             day_line(0),
             day_line(1),
             Line::from(vec![
-                Span::styled(format!("{:<16}", "Total"), dim),
-                Span::styled(
-                    format!("{total}/{}  {:.0}%", judging.day_max(0) + judging.day_max(1), judging.weighted(team.id)),
-                    bold(theme.accent),
-                ),
+                Span::styled(format!("{:<16}", "Result"), dim),
+                Span::styled(format!("{:.0}%", judging.weighted(team.id)), bold(theme.accent)),
             ]),
             Line::from(""),
             Line::from(vec![
@@ -1845,7 +1981,7 @@ fn draw_team(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
     frame.render_widget(Paragraph::new(notes).block(section(theme, "MENTOR NOTES")), rows[5]);
 
     // Keys
-    let keys = [("r", "Refresh"), ("o", "Open repo"), ("g", "Goal"), ("Space", "Toggle"), ("s", "Score"), ("p", "Pitch"), ("n", "Note"), ("f", "Fetch"), ("u", "Pull"), ("m", "Flag"), ("Esc", "Back")];
+    let keys = [("r", "Refresh"), ("R", "All"), ("e", "Edit"), ("M", "Member"), ("o", "Open repo"), ("g", "Goal"), ("Space", "Toggle"), ("s", "Score"), ("p", "Pitch"), ("n", "Note"), ("f", "Fetch"), ("u", "Pull"), ("m", "Flag"), ("Esc", "Back")];
     let key_spans: Vec<Span> = keys
         .iter()
         .flat_map(|(k, label)| [Span::styled(format!("[{k}] "), bold(theme.accent)), Span::raw(format!("{label}  "))])

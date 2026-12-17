@@ -77,6 +77,9 @@ struct Team {
     /// When set, the repo is frozen: no fetch or sync, so its commits stay as they were.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     locked_at: Option<String>,
+    /// Edited in the TUI: the registration database sync no longer changes this team.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    edited: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,9 +95,16 @@ struct Config {
     theme: String,
     #[serde(default)]
     rules: Vec<String>,
+    /// Mentor (coach) names for this event.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mentors: Vec<String>,
     /// Pull accepted teams from the registration database while the TUI runs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     db_sync: bool,
+    /// Teams deleted in the TUI. Kept so the database sync does not bring them back
+    /// and their ids are never reused (mentor notes, scores and repos are keyed by id).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    deleted_teams: Vec<Team>,
 }
 
 impl Default for Config {
@@ -107,7 +117,9 @@ impl Default for Config {
             fetch_every_sec: 60,
             theme: "cyan".into(),
             rules: Vec::new(),
+            mentors: Vec::new(),
             db_sync: false,
+            deleted_teams: Vec::new(),
             teams: (1..=MAX_TEAMS)
                 .map(|id| Team {
                     id,
@@ -190,6 +202,8 @@ struct Stats {
     msg: String,
     days: BTreeMap<String, usize>,
     spark: String,
+    /// Remote branches (name, last commit time), newest first.
+    branches: Vec<(String, i64)>,
 }
 
 impl Default for Stats {
@@ -202,6 +216,7 @@ impl Default for Stats {
             msg: "-".into(),
             days: BTreeMap::from([("4".into(), 0), ("5".into(), 0), ("6".into(), 0)]),
             spark: String::new(),
+            branches: Vec::new(),
         }
     }
 }
@@ -219,6 +234,7 @@ enum UiScreen {
     Deadlines,
     Projects,
     Settings,
+    Presence,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,6 +251,14 @@ enum PromptKind {
     RepoUrl(u8),
     /// "y" confirms deleting the team's repo link and local copy.
     RepoDelete(u8),
+    /// "Name" or "Name, github" for a new member of the given team.
+    AddMember(u8),
+    /// "y" confirms deleting the team from the event.
+    DeleteTeam(u8),
+    /// New value for row `.1` of the team editor of team `.0`.
+    EditField(u8, usize),
+    /// Name of a new team.
+    NewTeam,
 }
 
 /// Results from background threads, applied on the UI thread.
@@ -256,8 +280,12 @@ struct AppState {
     selected: usize,
     team_id: Option<u8>,
     team_popup: bool,
+    /// Team editor popup: team id and focused row.
+    editor: Option<(u8, usize)>,
     goal_index: usize,
     prompt: Option<(PromptKind, String)>,
+    /// Byte offset of the text cursor in `prompt`; `None` means the end.
+    prompt_cursor: Option<usize>,
     event_draft_name: String,
     event_draft_start: String,
     event_draft_deadline: String,
@@ -271,6 +299,8 @@ struct AppState {
     score_day: usize,
     /// Rubric index focused for +/- point editing on the Scores tab.
     score_col: usize,
+    /// Night shown on the Presence tab; 0 means the latest night with marks.
+    presence_night: u8,
     settings_index: usize,
     /// Live row filter for table tabs, typed after `/`.
     filter: String,
@@ -288,8 +318,105 @@ struct AppState {
 fn filterable(screen: UiScreen) -> bool {
     matches!(
         screen,
-        UiScreen::Members | UiScreen::Teams | UiScreen::Scores | UiScreen::Deadlines | UiScreen::Projects
+        UiScreen::Members
+            | UiScreen::Teams
+            | UiScreen::Scores
+            | UiScreen::Deadlines
+            | UiScreen::Projects
+            | UiScreen::Presence
     )
+}
+
+/// Rows of the Presence tab after the filter: (team id, team name, member name).
+fn presence_rows(app: &AppState, paths: &EventPaths) -> AppResult<Vec<(u8, String, String)>> {
+    let config = read_config(&paths.config)?;
+    Ok(config
+        .teams
+        .iter()
+        .flat_map(|t| t.members.iter().map(move |m| (t.id, t.name.clone(), m.name.clone())))
+        .filter(|(_, team, member)| matches_filter(&app.filter, &format!("{team} {member}")))
+        .collect())
+}
+
+/// Night shown on the Presence tab: the chosen one, else the latest night with marks, else 1.
+fn presence_night(app: &AppState, judging: &judging::Judging) -> u8 {
+    if app.presence_night > 0 {
+        app.presence_night
+    } else {
+        judging.presence.nights.keys().next_back().copied().unwrap_or(1)
+    }
+}
+
+/// Presence tab keys. Returns false when the key is not one of them.
+fn presence_key(app: &mut AppState, key: KeyEvent) -> AppResult<bool> {
+    use judging::Mark;
+    let paths = app.event.clone().ok_or("no event selected")?;
+    let mut judging = judging::Judging::load(&paths.config)?;
+    let night = presence_night(app, &judging);
+    let rows = presence_rows(app, &paths)?;
+    let row = rows.get(app.selected.min(rows.len().saturating_sub(1))).cloned();
+    let advance = |app: &mut AppState| app.selected = (app.selected + 1).min(rows.len().saturating_sub(1));
+    match key.code {
+        KeyCode::Char('n') | KeyCode::Char('N') => {
+            let next = if key.code == KeyCode::Char('n') { night.saturating_add(1) } else { night.saturating_sub(1) };
+            app.presence_night = next.clamp(1, 9);
+            app.status = judging.presence.label(app.presence_night);
+            return Ok(true);
+        }
+        KeyCode::Char('p' | 'w' | 'a' | ' ') | KeyCode::Enter if row.is_some() => {
+            let (team, _, member) = row.unwrap();
+            let current = judging.mark(night, team, &member);
+            let mark = match key.code {
+                KeyCode::Char('p') | KeyCode::Enter => Some(Mark::Present),
+                KeyCode::Char('w') => Some(Mark::Home),
+                KeyCode::Char('a') => Some(Mark::Absent),
+                _ => match current {
+                    None => Some(Mark::Present),
+                    Some(Mark::Present) => Some(Mark::Home),
+                    Some(Mark::Home) => Some(Mark::Absent),
+                    Some(Mark::Absent) => None,
+                },
+            };
+            judging.set_mark(night, team, &member, mark);
+            judging.save(&paths.config)?;
+            let t = judging.tally(team, Some(night));
+            app.status = format!("Night {night}: {member} {:?} · team {}/{}", mark.map_or("unmarked".into(), |m| format!("{m:?}")), t.present, t.marked);
+            if key.code != KeyCode::Char(' ') {
+                advance(app);
+            }
+        }
+        KeyCode::Backspace | KeyCode::Delete if row.is_some() => {
+            let (team, _, member) = row.unwrap();
+            judging.set_mark(night, team, &member, None);
+            judging.save(&paths.config)?;
+            app.status = format!("Night {night}: {member} cleared");
+        }
+        KeyCode::Char('P') if row.is_some() => {
+            let (team, name, _) = row.unwrap();
+            let config = read_config(&paths.config)?;
+            for member in &team_by_id(&config, team)?.members {
+                judging.set_mark(night, team, &member.name, Some(Mark::Present));
+            }
+            judging.save(&paths.config)?;
+            let t = judging.tally(team, Some(night));
+            app.status = format!("Night {night}: {name} all present {}/{}", t.present, t.marked);
+            // Jump to the next team's first member.
+            while rows.get(app.selected + 1).is_some_and(|r| r.0 == team) {
+                app.selected += 1;
+            }
+            advance(app);
+        }
+        KeyCode::Char(c @ ('f' | 'b')) if row.is_some() => {
+            let (team, _, member) = row.unwrap();
+            let want = if c == 'f' { "F" } else { "M" };
+            let new = if judging.gender(team, &member) == want { "" } else { want };
+            judging.set_gender(team, &member, new);
+            judging.save(&paths.config)?;
+            app.status = format!("{member}: {}", match new { "F" => "girl", "M" => "boy", _ => "gender cleared" });
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
 
 /// Case-insensitive substring match; an empty filter matches everything.
@@ -465,14 +592,9 @@ struct ScoreCliArgs {
     id: u8,
     #[arg(long, default_value_t = 1)]
     day: usize,
-    #[arg(long)]
-    presence: u8,
-    #[arg(long)]
-    presentation: u8,
-    #[arg(long)]
-    project: u8,
-    #[arg(long)]
-    teamwork: u8,
+    /// Day 1: validation. Day 2: PowerPoint creativity. Presence comes from the night roll calls.
+    #[arg(required = true)]
+    points: Vec<u8>,
 }
 
 #[derive(Args)]
@@ -755,7 +877,7 @@ fn git_cached(paths: &EventPaths, team: &Team, args: &[&str]) -> AppResult<Strin
 
 fn git(paths: &EventPaths, team: &Team, args: &[&str]) -> AppResult<String> {
     // Anything that is not a pure read may change history: drop cached reads.
-    if !matches!(args.first(), Some(&("log" | "symbolic-ref" | "rev-parse"))) {
+    if !matches!(args.first(), Some(&("log" | "symbolic-ref" | "rev-parse" | "for-each-ref"))) {
         clear_git_cache();
     }
     let dir = paths.repo_dir(team);
@@ -1035,8 +1157,15 @@ fn ref_name(paths: &EventPaths, team: &Team) -> String {
 
 fn stats(paths: &EventPaths, team: &Team) -> Stats {
     let mut result = Stats::default();
-    let reference = ref_name(paths, team);
-    if reference.is_empty() {
+    // Every remote branch, not only the default one: teams often work on side branches first.
+    result.branches = git_cached(
+        paths,
+        team,
+        &["for-each-ref", "--format=%(refname:lstrip=3)%09%(committerdate:unix)", "refs/remotes/origin"],
+    )
+    .map(|out| parse_branches(&out))
+    .unwrap_or_default();
+    if result.branches.is_empty() {
         return result;
     }
     let log = match git_cached(
@@ -1044,7 +1173,7 @@ fn stats(paths: &EventPaths, team: &Team) -> Stats {
         team,
         &[
             "log",
-            &reference,
+            "--remotes=origin",
             "--format=%ct%x1f%an%x1f%s%x1f%ad",
             "--date=format-local:%w",
         ],
@@ -1097,6 +1226,28 @@ fn stats(paths: &EventPaths, team: &Team) -> Stats {
         })
         .collect();
     result
+}
+
+/// Parses `for-each-ref` lines `name<TAB>unix time` into branches, newest first, without `HEAD`.
+fn parse_branches(out: &str) -> Vec<(String, i64)> {
+    let mut branches: Vec<(String, i64)> = out
+        .lines()
+        .filter_map(|line| {
+            let (name, time) = line.split_once('\t')?;
+            (name != "HEAD").then(|| (name.to_string(), time.trim().parse().unwrap_or(0)))
+        })
+        .collect();
+    branches.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    branches
+}
+
+/// Short branch summary for tables: `main` or `3 · newest-branch`.
+fn branch_summary(stats: &Stats) -> String {
+    match stats.branches.as_slice() {
+        [] => "-".into(),
+        [(only, _)] => only.clone(),
+        [(newest, _), ..] => format!("{} · {newest}", stats.branches.len()),
+    }
 }
 
 fn state(paths: &EventPaths, team: &Team, stats: &Stats) -> &'static str {
@@ -1539,18 +1690,17 @@ fn cli_score(paths: &EventPaths, args: ScoreCliArgs) -> AppResult<()> {
     let mut judging = judging::Judging::load(&paths.config)?;
     let config = read_config(&paths.config)?;
     let team = team_by_id(&config, args.id)?;
-    let values = vec![
-        args.presence.min(5),
-        args.presentation.min(5),
-        args.project.min(5),
-        args.teamwork.min(5),
-    ];
-    let tot: u32 = values.iter().map(|&x| x as u32).sum();
-    judging.score_mut(args.id, day_idx).values = values.clone();
+    judging.set_day(args.id, day_idx, &args.points)?;
     judging.save(&paths.config)?;
     println!(
-        "Team #{:02} {} Day {} score: Presence {}/5, Presentation {}/5, Project {}/5, Team Work {}/5 -> Total {}/20",
-        team.id, team.name, args.day, values[0], values[1], values[2], values[3], tot
+        "Team #{:02} {} Day {} ({}): {}/{} -> result {:.1}%",
+        team.id,
+        team.name,
+        args.day,
+        judging.criteria_names(day_idx),
+        judging.total(args.id, day_idx).unwrap_or(0),
+        judging.day_max(day_idx),
+        judging.weighted(args.id)
     );
     Ok(())
 }
@@ -2416,6 +2566,10 @@ fn selected_team_id(app: &AppState, root: &Path) -> AppResult<u8> {
                 .ok_or_else(|| "no team selected".into())
         }
         UiScreen::Team => app.team_id.ok_or_else(|| "no team selected".into()),
+        UiScreen::Presence => {
+            let paths = app.event.as_ref().ok_or("no event selected")?;
+            presence_rows(app, paths)?.get(app.selected).map(|r| r.0).ok_or_else(|| "no member selected".into())
+        }
         UiScreen::Members => member_leaderboard(app)?
             .into_iter()
             .filter(|member| matches_filter(&app.filter, &member_key(member)))
@@ -2453,6 +2607,24 @@ fn apply_prompt(app: &mut AppState, root: &Path) -> AppResult<()> {
         return Ok(());
     }
     match kind {
+        PromptKind::EditField(team_id, row) => {
+            app.status = edit_team_field(app, team_id, row, &text)?;
+        }
+        PromptKind::NewTeam => {
+            let id = new_team(app, &text)?;
+            app.editor = Some((id, 0));
+            app.status = format!("✓ team #{id:02} created · fill in the fields");
+        }
+        PromptKind::AddMember(team_id) => {
+            app.status = add_member(app, team_id, &text)?;
+        }
+        PromptKind::DeleteTeam(team_id) => {
+            app.status = if text.trim().eq_ignore_ascii_case("y") {
+                delete_team(app, team_id)?
+            } else {
+                "Delete cancelled".into()
+            };
+        }
         PromptKind::RepoDelete(team_id) => {
             app.status = if text.trim().eq_ignore_ascii_case("y") {
                 delete_team_repo(app, team_id)?
@@ -2655,6 +2827,10 @@ fn table_item_count(app: &AppState, root: &Path) -> AppResult<usize> {
                 _ => visible_teams(app, paths)?.len(),
             })
         }
+        UiScreen::Presence => match &app.event {
+            Some(paths) => Ok(presence_rows(app, paths)?.len()),
+            None => Ok(0),
+        },
         UiScreen::Dashboard | UiScreen::Team | UiScreen::Settings => Ok(0),
     }
 }
@@ -2713,22 +2889,71 @@ fn handle_key(app: &mut AppState, root: &Path, key: KeyEvent) -> AppResult<()> {
             _ => {}
         }
     }
+    if app.prompt.is_none() {
+        app.prompt_cursor = None;
+    }
     if let Some((kind, mut text)) = app.prompt.take() {
+        let mut cursor = app.prompt_cursor.filter(|&at| text.is_char_boundary(at)).unwrap_or(text.len());
+        let prev = text[..cursor].chars().next_back().map_or(cursor, |ch| cursor - ch.len_utf8());
+        let next = text[cursor..].chars().next().map_or(cursor, |ch| cursor + ch.len_utf8());
         match key.code {
             KeyCode::Esc => return Ok(()),
             KeyCode::Enter => {
                 app.prompt = Some((kind, text));
                 apply_prompt(app, root)?;
+                return Ok(());
             }
+            KeyCode::Left => cursor = prev,
+            KeyCode::Right => cursor = next,
+            KeyCode::Home => cursor = 0,
+            KeyCode::End => cursor = text.len(),
             KeyCode::Backspace => {
-                text.pop();
-                app.prompt = Some((kind, text));
+                text.replace_range(prev..cursor, "");
+                cursor = prev;
             }
+            KeyCode::Delete => text.replace_range(cursor..next, ""),
             KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                text.push(ch);
-                app.prompt = Some((kind, text));
+                text.insert(cursor, ch);
+                cursor += ch.len_utf8();
             }
-            _ => app.prompt = Some((kind, text)),
+            _ => {}
+        }
+        app.prompt_cursor = Some(cursor);
+        app.prompt = Some((kind, text));
+        return Ok(());
+    }
+    if let Some((team_id, row)) = app.editor {
+        let rows = {
+            let paths = app.event.as_ref().ok_or("no event selected")?;
+            editor_rows(team_by_id(&read_config(&paths.config)?, team_id)?).len()
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                app.editor = None;
+                app.status = "Editor closed".into();
+            }
+            KeyCode::Up | KeyCode::Char('k') => app.editor = Some((team_id, row.saturating_sub(1))),
+            KeyCode::Down | KeyCode::Char('j') => app.editor = Some((team_id, (row + 1).min(rows - 1))),
+            KeyCode::Enter | KeyCode::Char('e') if row == EDIT_REPO_ROW => {
+                if app.busy.is_some() {
+                    return Err("wait for the current repository check to finish".into());
+                }
+                let paths = app.event.as_ref().ok_or("no event selected")?;
+                let current = team_by_id(&read_config(&paths.config)?, team_id)?.repo.clone();
+                app.prompt = Some((PromptKind::RepoUrl(team_id), current));
+            }
+            KeyCode::Enter | KeyCode::Char('e') => {
+                let paths = app.event.as_ref().ok_or("no event selected")?;
+                let config = read_config(&paths.config)?;
+                let value = editor_rows(team_by_id(&config, team_id)?).swap_remove(row).1;
+                app.prompt = Some((PromptKind::EditField(team_id, row), value));
+            }
+            KeyCode::Char('a') => app.prompt = Some((PromptKind::AddMember(team_id), String::new())),
+            KeyCode::Char('d') | KeyCode::Delete => {
+                app.status = clear_team_field(app, team_id, row)?;
+                app.editor = Some((team_id, row.min(rows.saturating_sub(2))));
+            }
+            _ => {}
         }
         return Ok(());
     }
@@ -2786,6 +3011,12 @@ fn handle_key(app: &mut AppState, root: &Path, key: KeyEvent) -> AppResult<()> {
                 let id = app.team_id.ok_or("no team selected")?;
                 start_refresh(app, Some(id))?;
             }
+            KeyCode::Char('R') => start_refresh(app, None)?,
+            KeyCode::Char('e') => app.editor = app.team_id.map(|id| (id, 0)),
+            KeyCode::Char('M') => {
+                let id = app.team_id.ok_or("no team selected")?;
+                app.prompt = Some((PromptKind::AddMember(id), String::new()));
+            }
             KeyCode::Char('o') => {
                 let id = app.team_id.ok_or("no team selected")?;
                 app.status = open_repo(app, id)?;
@@ -2835,10 +3066,23 @@ fn handle_key(app: &mut AppState, root: &Path, key: KeyEvent) -> AppResult<()> {
         }
         return Ok(());
     }
-    // Plain `r` refreshes everywhere except Settings, where it adds a rule.
+    if app.screen == UiScreen::Presence && presence_key(app, key)? {
+        return Ok(());
+    }
+    // Plain `r` refreshes the selected team (or everything where nothing is selected);
+    // on Settings it adds a rule. `R` always refreshes everything.
     if key.code == KeyCode::Char('r') && key.modifiers.is_empty() && app.screen != UiScreen::Settings {
-        let only = if app.screen == UiScreen::Team { app.team_id } else { None };
+        let only = match app.screen {
+            UiScreen::Team => app.team_id,
+            UiScreen::Teams | UiScreen::Projects | UiScreen::Scores | UiScreen::Members => {
+                Some(selected_team_id(app, root)?)
+            }
+            _ => None,
+        };
         return start_refresh(app, only);
+    }
+    if key.code == KeyCode::Char('R') {
+        return start_refresh(app, None);
     }
     if filterable(app.screen) && key.code == KeyCode::Char('/') {
         app.filter_typing = true;
@@ -2868,6 +3112,7 @@ fn handle_key(app: &mut AppState, root: &Path, key: KeyEvent) -> AppResult<()> {
             UiScreen::Deadlines,
             UiScreen::Projects,
             UiScreen::Settings,
+            UiScreen::Presence,
         ];
         let current = match app.screen {
             UiScreen::Home | UiScreen::Dashboard => 0,
@@ -2877,6 +3122,7 @@ fn handle_key(app: &mut AppState, root: &Path, key: KeyEvent) -> AppResult<()> {
             UiScreen::Deadlines => 4,
             UiScreen::Projects => 5,
             UiScreen::Settings => 6,
+            UiScreen::Presence => 7,
             UiScreen::Queue => 0,
         };
         let previous = matches!(key.code, KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h'));
@@ -2891,7 +3137,7 @@ fn handle_key(app: &mut AppState, root: &Path, key: KeyEvent) -> AppResult<()> {
         app.status = format!("{} tab", next + 1);
         return Ok(());
     }
-    if let KeyCode::Char(number @ '1'..='7') = key.code {
+    if let KeyCode::Char(number @ '1'..='8') = key.code {
         app.screen = match number {
             '1' => UiScreen::Dashboard,
             '2' => UiScreen::Members,
@@ -2899,7 +3145,8 @@ fn handle_key(app: &mut AppState, root: &Path, key: KeyEvent) -> AppResult<()> {
             '4' => UiScreen::Scores,
             '5' => UiScreen::Deadlines,
             '6' => UiScreen::Projects,
-            _ => UiScreen::Settings,
+            '7' => UiScreen::Settings,
+            _ => UiScreen::Presence,
         };
         app.selected = 0;
         app.filter.clear();
@@ -2910,7 +3157,7 @@ fn handle_key(app: &mut AppState, root: &Path, key: KeyEvent) -> AppResult<()> {
         cycle_theme(app)?;
         return Ok(());
     }
-    if key.code == KeyCode::Char('R') {
+    if key.code == KeyCode::Char('x') {
         let paths = app.event.as_ref().ok_or("no event selected")?;
         let path = report::generate_text_report(&paths.config)?;
         app.status = format!("Report saved: {}", path.display());
@@ -3118,7 +3365,7 @@ fn handle_key(app: &mut AppState, root: &Path, key: KeyEvent) -> AppResult<()> {
         }
         (UiScreen::Scores, KeyCode::Char('d')) => {
             app.score_day = if app.score_day == 0 { 1 } else { 0 };
-            app.score_col = judging::PRESENCE;
+            app.score_col = judging::day_criteria(app.score_day)[0];
             app.status = format!("Switched to Day {}", app.score_day + 1);
         }
         (UiScreen::Scores, KeyCode::Char('c')) => {
@@ -3136,7 +3383,7 @@ fn handle_key(app: &mut AppState, root: &Path, key: KeyEvent) -> AppResult<()> {
             let mut judging = judging::Judging::load(&paths.config)?;
             let day_idx = app.score_day.min(1);
             if !judging::day_criteria(day_idx).contains(&app.score_col) {
-                app.score_col = judging::PRESENCE;
+                app.score_col = judging::day_criteria(day_idx)[0];
             }
             let value = judging.adjust(id, day_idx, app.score_col, if ch == '-' { -1 } else { 1 })?;
             judging.save(&paths.config)?;
@@ -3155,6 +3402,7 @@ fn handle_key(app: &mut AppState, root: &Path, key: KeyEvent) -> AppResult<()> {
             let id = selected_team_id(app, root)?;
             app.status = open_repo(app, id)?;
         }
+        (UiScreen::Projects, KeyCode::Char('b')) => start_backup_all(app)?,
         (UiScreen::Projects | UiScreen::Teams, KeyCode::Char('a')) => {
             if app.busy.is_some() {
                 return Err("wait for the current repository check to finish".into());
@@ -3163,6 +3411,18 @@ fn handle_key(app: &mut AppState, root: &Path, key: KeyEvent) -> AppResult<()> {
             let paths = app.event.as_ref().ok_or("no event selected")?;
             let current = team_by_id(&read_config(&paths.config)?, id)?.repo.clone();
             app.prompt = Some((PromptKind::RepoUrl(id), current));
+        }
+        (UiScreen::Teams | UiScreen::Team, KeyCode::Char('M')) => {
+            let id = selected_team_id(app, root)?;
+            app.prompt = Some((PromptKind::AddMember(id), String::new()));
+        }
+        (UiScreen::Teams | UiScreen::Team, KeyCode::Char('e')) => {
+            app.editor = Some((selected_team_id(app, root)?, 0));
+        }
+        (UiScreen::Teams, KeyCode::Char('n')) => app.prompt = Some((PromptKind::NewTeam, String::new())),
+        (UiScreen::Teams, KeyCode::Char('D')) => {
+            let id = selected_team_id(app, root)?;
+            app.prompt = Some((PromptKind::DeleteTeam(id), String::new()));
         }
         (UiScreen::Scores, KeyCode::Char('e')) => {
             let id = selected_team_id(app, root)?;
@@ -3387,6 +3647,129 @@ fn save_registrations_mirror(paths: &EventPaths, raw: &str) -> AppResult<()> {
     fs::write(&path, raw).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
+/// Manual "backup all", in the background: for every team, a folder `<event>/backups/projects/<team
+/// name>/` with a full clone of its repo (files visible, all branches) and `backup-status.json`
+/// (team record and repo status). Each press overwrites the previous copy.
+fn start_backup_all(app: &mut AppState) -> AppResult<()> {
+    if let Some(job) = &app.busy {
+        return Err(format!("busy: {job}"));
+    }
+    let paths = app.event.clone().ok_or("no event selected")?;
+    let config = read_config(&paths.config)?;
+    let (dir, _) = event_data_files(&paths);
+    let folder = dir.join("backups").join("projects");
+    app.busy = Some(format!("Backing up {} team repos…", config.teams.len()));
+    let sender = app.bg_tx.clone();
+    thread::spawn(move || {
+        // shortcut: two teams with the same name share one file; add the id if that ever happens.
+        let name_of = |team: &Team| if team.name.trim().is_empty() { format!("team-{:02}", team.id) } else { team.name.clone() };
+        // All repos at once: one GitHub round trip each takes seconds, so in a row it takes minutes.
+        let results: Vec<(u8, bool)> = thread::scope(|scope| {
+            let jobs: Vec<_> = config
+                .teams
+                .iter()
+                .filter(|team| !team.repo.trim().is_empty())
+                .map(|team| {
+                    let copy = folder.join(backup::safe_name(&name_of(team)));
+                    (team.id, scope.spawn(move || backup::backup_repo(team.repo.trim(), &copy).is_ok()))
+                })
+                .collect();
+            jobs.into_iter().map(|(id, job)| (id, job.join().unwrap_or(false))).collect()
+        });
+        // Big repos can stall while sharing bandwidth with the rest: retry failures one at a time.
+        let results: Vec<(u8, bool)> = results
+            .into_iter()
+            .map(|(id, ok)| {
+                let retry = || {
+                    let team = config.teams.iter().find(|t| t.id == id)?;
+                    backup::backup_repo(team.repo.trim(), &folder.join(backup::safe_name(&name_of(team)))).ok()
+                };
+                (id, ok || retry().is_some())
+            })
+            .collect();
+        let mirrored = results.iter().filter(|(_, ok)| *ok).count();
+        let mut failed: Vec<String> = results.iter().filter(|(_, ok)| !ok).map(|(id, _)| format!("#{id:02}")).collect();
+        let saved_at = Local::now().to_rfc3339();
+        let mut saved = 0;
+        // Member emails come from the local copy of the registrations reply (teams.json has none).
+        let registrations: Vec<serde_json::Value> = fs::read_to_string(dir.join("backups").join(REGISTRATIONS_MIRROR))
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let mut contacts = String::from("team,kind,name,email,commits\n");
+        for team in &config.teams {
+            let team_dir = folder.join(backup::safe_name(&name_of(team)));
+            let activity = stats(&paths, team);
+            let registered = registrations.iter().find(|row| {
+                row["id"].as_str().is_some_and(|id| team.db_id.as_deref() == Some(id))
+                    || row["team_name"].as_str().is_some_and(|name| name.trim().eq_ignore_ascii_case(team.name.trim()))
+            });
+            let members: Vec<serde_json::Value> = match registered.and_then(|row| row["team_members"].as_array()) {
+                Some(rows) => rows
+                    .iter()
+                    .map(|m| serde_json::json!({ "name": m["full_name"], "email": m["email"], "leader": m["is_leader"] }))
+                    .collect(),
+                None => team.members.iter().map(|m| serde_json::json!({ "name": m.name, "email": null })).collect(),
+            };
+            let contributors = if team.repo.trim().is_empty() { Vec::new() } else { backup::contributors(&team_dir) };
+            for m in &members {
+                contacts.push_str(&csv_row(&[&team.name, "member", m["name"].as_str().unwrap_or(""), m["email"].as_str().unwrap_or(""), ""]));
+            }
+            for (name, email, commits) in &contributors {
+                contacts.push_str(&csv_row(&[&team.name, "contributor", name, email, &commits.to_string()]));
+            }
+            let status = serde_json::json!({
+                "event": config.event,
+                "saved_at": saved_at,
+                "team": team,
+                "state": state(&paths, team, &activity),
+                "commits": activity.commits,
+                "branches": activity
+                    .branches
+                    .iter()
+                    .map(|(name, last)| serde_json::json!({ "name": name, "last_commit": last }))
+                    .collect::<Vec<_>>(),
+                "last_commit": activity.last,
+                "last_message": activity.msg,
+                "members": members,
+                "contributors": contributors
+                    .iter()
+                    .map(|(name, email, commits)| serde_json::json!({ "name": name, "email": email, "commits": commits }))
+                    .collect::<Vec<_>>(),
+            });
+            // Written after the clone: the clone's reset/clean would remove it otherwise.
+            let written = serde_json::to_string_pretty(&status)
+                .map_err(|e| e.to_string())
+                .and_then(|text| {
+                    fs::create_dir_all(&team_dir).map_err(|e| e.to_string())?;
+                    fs::write(team_dir.join("backup-status.json"), text).map_err(|e| e.to_string())
+                });
+            match written {
+                Ok(()) => saved += 1,
+                Err(_) => failed.push(format!("#{:02} status", team.id)),
+            }
+        }
+        if fs::write(folder.join("contacts.csv"), contacts).is_err() {
+            failed.push("contacts.csv".into());
+        }
+        let mut message = format!("✓ backed up {saved} teams ({mirrored} full repos) to {}", folder.display());
+        if !failed.is_empty() {
+            message.push_str(&format!(" · ✗ failed: {}", failed.join(" ")));
+        }
+        let _ = sender.send(BgEvent::Refreshed(Ok(message)));
+    });
+    Ok(())
+}
+
+/// One CSV line; fields with commas, quotes or newlines are quoted.
+fn csv_row(fields: &[&str]) -> String {
+    let cells: Vec<String> = fields
+        .iter()
+        .map(|f| if f.contains([',', '"', '\n']) { format!("\"{}\"", f.replace('"', "\"\"")) } else { f.to_string() })
+        .collect();
+    format!("{}\n", cells.join(","))
+}
+
 /// Timed snapshot; quiet unless it fails.
 fn auto_backup(app: &mut AppState) {
     app.last_backup = Instant::now();
@@ -3443,6 +3826,134 @@ fn delete_team_repo(app: &AppState, team_id: u8) -> AppResult<String> {
 }
 
 /// Opens a team's repository page in the default browser.
+const EDIT_REPO_ROW: usize = 4;
+const EDIT_MEMBER_ROW: usize = 5;
+
+/// Rows of the team editor: fixed fields, then name and GitHub handle of each member.
+fn editor_rows(team: &Team) -> Vec<(String, String)> {
+    let text = |value: &Option<String>| value.clone().unwrap_or_default();
+    let mut rows = vec![
+        ("Name".to_string(), team.name.clone()),
+        ("Project".to_string(), text(&team.project)),
+        ("Seat".to_string(), text(&team.seat)),
+        ("Leader phone".to_string(), text(&team.phone)),
+        ("Repo".to_string(), team.repo.clone()),
+    ];
+    for (index, member) in team.members.iter().enumerate() {
+        let role = if index == 0 { " (leader)" } else { "" };
+        rows.push((format!("Member {}{role}", index + 1), member.name.clone()));
+        rows.push((format!("  GitHub {}", index + 1), member.github.clone()));
+    }
+    rows
+}
+
+fn edit_team_field(app: &AppState, team_id: u8, row: usize, input: &str) -> AppResult<String> {
+    let paths = app.event.as_ref().ok_or("no event selected")?;
+    let mut config = read_config(&paths.config)?;
+    let team = team_by_id_mut(&mut config, team_id)?;
+    let value = input.trim().to_string();
+    let optional = || (!value.is_empty()).then(|| value.clone());
+    let label = editor_rows(team).get(row).map(|r| r.0.trim().to_string()).ok_or("no field selected")?;
+    match row {
+        0 if value.is_empty() => return Err("✗ team name cannot be empty".into()),
+        0 => team.name = value.clone(),
+        1 => team.project = optional(),
+        2 => team.seat = optional(),
+        3 => team.phone = optional(),
+        EDIT_REPO_ROW => return Err("use the repo prompt to change the repo".into()),
+        _ => {
+            let member = team.members.get_mut((row - EDIT_MEMBER_ROW) / 2).ok_or("no member selected")?;
+            if (row - EDIT_MEMBER_ROW) % 2 == 0 {
+                if value.is_empty() {
+                    return Err("✗ member name cannot be empty · d deletes the member".into());
+                }
+                member.name = value.clone();
+            } else {
+                member.github = value.trim_start_matches('@').to_string();
+            }
+        }
+    }
+    team.edited = true;
+    write_config(&paths.config, &config)?;
+    Ok(format!("✓ #{team_id:02} {label} = {}", if value.is_empty() { "-" } else { &value }))
+}
+
+/// `d` in the editor: deletes the member on a member row, clears an optional field otherwise.
+fn clear_team_field(app: &AppState, team_id: u8, row: usize) -> AppResult<String> {
+    if row >= EDIT_MEMBER_ROW {
+        let paths = app.event.as_ref().ok_or("no event selected")?;
+        let mut config = read_config(&paths.config)?;
+        let team = team_by_id_mut(&mut config, team_id)?;
+        let index = (row - EDIT_MEMBER_ROW) / 2;
+        if index >= team.members.len() {
+            return Err("no member selected".into());
+        }
+        let member = team.members.remove(index);
+        team.edited = true;
+        write_config(&paths.config, &config)?;
+        return Ok(format!("✓ removed {} from #{team_id:02}", member.name));
+    }
+    match row {
+        0 => Err("✗ team name cannot be empty · use D on Teams to delete the team".into()),
+        EDIT_REPO_ROW => Err("use Enter, then Ctrl+D in the repo prompt to delete the repo".into()),
+        _ => edit_team_field(app, team_id, row, ""),
+    }
+}
+
+/// Adds a team with the next unused id (deleted teams' ids are never reused).
+fn new_team(app: &AppState, name: &str) -> AppResult<u8> {
+    let paths = app.event.as_ref().ok_or("no event selected")?;
+    let mut config = read_config(&paths.config)?;
+    let id = config
+        .teams
+        .iter()
+        .chain(&config.deleted_teams)
+        .map(|team| team.id)
+        .max()
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or("no team ids left")?;
+    config.teams.push(Team { id, name: name.trim().into(), edited: true, ..Team::default() });
+    write_config(&paths.config, &config)?;
+    Ok(id)
+}
+
+fn add_member(app: &AppState, team_id: u8, input: &str) -> AppResult<String> {
+    let paths = app.event.as_ref().ok_or("no event selected")?;
+    let (name, github) = input.split_once(',').unwrap_or((input, ""));
+    let (name, github) = (name.trim(), github.trim().trim_start_matches('@'));
+    if name.is_empty() {
+        return Err("✗ member name is empty".into());
+    }
+    let mut config = read_config(&paths.config)?;
+    let team = team_by_id_mut(&mut config, team_id)?;
+    if team.members.len() >= MAX_MEMBERS {
+        return Err(format!("✗ #{team_id:02} {} already has {MAX_MEMBERS} members", team.name));
+    }
+    if team.members.iter().any(|m| m.name.trim().eq_ignore_ascii_case(name)) {
+        return Err(format!("✗ {name} is already in #{team_id:02} {}", team.name));
+    }
+    team.members.push(Member { name: name.into(), github: github.into() });
+    team.edited = true;
+    let message = format!("✓ added {name} to #{team_id:02} {} ({}/{MAX_MEMBERS})", team.name, team.members.len());
+    write_config(&paths.config, &config)?;
+    Ok(message)
+}
+
+/// Moves the team to `deleted_teams`; its repo copy, notes and scores stay on disk.
+fn delete_team(app: &mut AppState, team_id: u8) -> AppResult<String> {
+    let paths = app.event.as_ref().ok_or("no event selected")?;
+    let mut config = read_config(&paths.config)?;
+    let index = config.teams.iter().position(|team| team.id == team_id).ok_or("team not found")?;
+    backup_event(paths)?;
+    let team = config.teams.remove(index);
+    let message = format!("✓ deleted #{team_id:02} {} (kept in teams.json under deleted_teams)", team.name);
+    config.deleted_teams.push(team);
+    write_config(&paths.config, &config)?;
+    app.selected = app.selected.min(config.teams.len().saturating_sub(1));
+    Ok(message)
+}
+
 fn open_repo(app: &AppState, team_id: u8) -> AppResult<String> {
     let paths = app.event.as_ref().ok_or("no event selected")?;
     let config = read_config(&paths.config)?;
@@ -3788,8 +4299,10 @@ fn run_tui(root: &Path, initial_event: Option<&str>) -> AppResult<()> {
         selected: 0,
         team_id: None,
         team_popup: false,
+        editor: None,
         goal_index: 0,
         prompt: None,
+        prompt_cursor: None,
         event_draft_name: String::new(),
         event_draft_start: String::new(),
         event_draft_deadline: String::new(),
@@ -3801,7 +4314,8 @@ fn run_tui(root: &Path, initial_event: Option<&str>) -> AppResult<()> {
         theme_path: theme_path.clone(),
         theme_error: startup_theme_error,
         score_day: 0,
-        score_col: judging::PRESENCE,
+        score_col: judging::VALIDATION,
+        presence_night: 0,
         settings_index: 0,
         filter: String::new(),
         filter_typing: false,
@@ -4095,5 +4609,28 @@ mod lock_tests {
         }
         assert!(!paths.repo_dir(&team).exists(), "nothing was cloned");
         fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod branch_tests {
+    use super::*;
+
+    #[test]
+    fn parse_branches_drops_head_and_sorts_newest_first() {
+        let out = "HEAD\t300\nmain\t100\nbackup\t300\nfeat/x\t200\n";
+        let names: Vec<String> = parse_branches(out).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["backup", "feat/x", "main"]);
+        assert!(parse_branches("").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod csv_tests {
+    use super::*;
+
+    #[test]
+    fn csv_row_quotes_only_when_needed() {
+        assert_eq!(csv_row(&["a", "b c", "x,y", "say \"hi\""]), "a,b c,\"x,y\",\"say \"\"hi\"\"\"\n");
     }
 }

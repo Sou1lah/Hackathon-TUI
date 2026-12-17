@@ -44,8 +44,15 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
 
     let done = checklist.items.iter().filter(|i| i.done).count();
     let title = format!(
-        "Event Checklist Thu-Sun · {done}/{} done · Space toggle · R report",
+        "Event Checklist Thu-Sun · {done}/{} done · Space toggle · x report",
         checklist.items.len()
     );
-    draw_table(frame, app, area, rows, ["Done", "Day", "Time", "Event", "Status"], Some(app.selected), &title);
+    let widths = vec![
+        Constraint::Length(5),
+        Constraint::Length(22),
+        Constraint::Length(14),
+        Constraint::Fill(1),
+        Constraint::Length(7),
+    ];
+    draw_table_sized(frame, app, area, rows, ["Done", "Day", "Time", "Event", "Status"], Some(app.selected), &title, widths);
 }
